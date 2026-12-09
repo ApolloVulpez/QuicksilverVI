@@ -5,9 +5,8 @@
 <p><strong>Quicksilver Powers for GTA VI 1.0.2.1</strong></p>
 
 ![Current version](https://img.shields.io/badge/current%20version-0.1.0-ec4899?style=flat-square)
-[![Downloads](https://img.shields.io/badge/downloads-0-10b981?style=flat-square)](https://github.com/ApolloVulpez/QuicksilverVI/releases)
+![Downloads](https://img.shields.io/github/downloads/ApolloVulpez/QuicksilverVI/total?label=downloads&color=brightgreen)
 [![License](https://img.shields.io/badge/license-MIT-ef4444?style=flat-square)](#license)
-
 [![Game version](https://img.shields.io/badge/xbox-1.0.2.1-f59e0b?style=flat-square)](#compatibility)
 [![Emulators](https://img.shields.io/badge/emulators-CNF--Larp%20%C2%B7%20LARPSLOP%20%C2%B7%20ReVIctory%20%C2%B7%20Vesper%20%C2%B7%20xmem-6366f1?style=flat-square)](#compatibility)
 
