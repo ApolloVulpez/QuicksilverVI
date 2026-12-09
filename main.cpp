@@ -5187,7 +5187,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (!api.has_capability("script_tick"))
         return VISE_ERR_NOT_SUPPORTED;
 
-    if (const auto fill = vise::fill_info(info, "Quicksilver", "6.18.0", "local"); fill != VISE_OK)
+    if (const auto fill = vise::fill_info(info, "Quicksilver", "0.1.0", "local"); fill != VISE_OK)
         return fill;
 
     const std::uintptr_t base = find_image_base();
@@ -5243,7 +5243,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     g_state.tick = handle;
     hud_start();
 
-    logf("Quicksilver 6.18: loaded (image %llX size %llX)",
+    logf("Quicksilver 0.1.0: loaded (image %llX size %llX)",
          static_cast<unsigned long long>(base), static_cast<unsigned long long>(g_state.image_size));
     return VISE_OK;
 }

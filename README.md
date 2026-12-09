@@ -4,8 +4,8 @@
 
 <p><strong>Quicksilver Powers for GTA VI 1.0.2.1</strong></p>
 
-![Current version](https://img.shields.io/badge/current%20version-6.18-ec4899?style=flat-square)
-[![Download](https://img.shields.io/badge/download-quicksilver.asi-10b981?style=flat-square)](quicksilver.asi)
+![Current version](https://img.shields.io/badge/current%20version-0.1.0-ec4899?style=flat-square)
+[![Downloads](https://img.shields.io/badge/downloads-0-10b981?style=flat-square)](https://github.com/ApolloVulpez/QuicksilverVI/releases)
 [![License](https://img.shields.io/badge/license-All%20Rights%20Reserved-ef4444?style=flat-square)](#license)
 
 [![Game version](https://img.shields.io/badge/game-1.0.2.1-f59e0b?style=flat-square)](#compatibility)
@@ -77,7 +77,7 @@ Quicksilver is a VISE plugin. **Install VISE for your runner first.** This repo 
 If your runner uses a different root, the rule is the same: `plugins\` next to the runner's `.exe`.
 
 3. Optional: copy `quicksilver.ini.example` to `quicksilver.ini` in the folder above `plugins\` (usually `bin\`, next to `vise.ini`). The plugin reads the file from there. With no file, the defaults run.
-4. Launch the game. VISE's `vise.log` should list `quicksilver.asi` under loaded plugins. With `log=1`, the plugin also writes `Quicksilver 6.18: loaded`.
+4. Launch the game. VISE's `vise.log` should list `quicksilver.asi` under loaded plugins. With `log=1`, the plugin also writes `Quicksilver 0.1.0: loaded`.
 
 ### Updating
 
