@@ -1,0 +1,110 @@
+name: Bug report
+description: Report a problem with QuicksilverVI.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read the README first. 
+
+        QuicksilverVI is a VISE plugin for GTA VI 1.0.2.1. Keep the report about this mod. VISE, emulator, and game bugs belong in their own trackers.
+  - type: input
+    id: quicksilver-version
+    attributes:
+      label: Quicksilver version
+      description: The version in the README or the load log.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: emulator
+    attributes:
+      label: Emulator
+      description: Which runner did you use?
+      options:
+        - CNF-Larp
+        - LARPSLOP
+        - ReVIctory
+        - Vesper
+        - xmem
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: emulator-version
+    attributes:
+      label: Emulator version
+      description: The emulator build or release name.
+      placeholder: "e.g. Larp 1.1.6, Larp-AMD 4.5"
+    validations:
+      required: true
+  - type: input
+    id: vise-version
+    attributes:
+      label: VISE version
+      description: The VISE release or the ABI shown in the log.
+      placeholder: "e.g. VISE 0.3.0, ABI 1.1"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the bug and when it started.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Give the shortest steps that show the bug.
+      placeholder: |
+        1. Start the game with ...
+        2. Hold A and tap D-pad Left ...
+        3. ...
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What should happen instead?
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Set log=1 in quicksilver.ini, reproduce the bug, then paste the matching lines from vise.log.
+      render: shell
+    validations:
+      required: false
+  - type: textarea
+    id: config
+    attributes:
+      label: quicksilver.ini
+      description: Paste your config if you changed a value. Remove personal paths.
+    validations:
+      required: false
+  - type: textarea
+    id: media
+    attributes:
+      label: Screenshots or video
+      description: Add links or drag files here if they help show the bug.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I use GTA VI 1.0.2.1.
+          required: true
+        - label: I installed the latest Quicksilver build and the VISE version for my runner.
+          required: true
+        - label: I read the README and this issue is not already reported.
+          required: true
+        - label: My report has no game files, game dumps, or copyrighted content.
+          required: true
