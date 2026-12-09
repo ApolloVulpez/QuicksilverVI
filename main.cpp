@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <string_view>
@@ -437,7 +438,8 @@ bool g_cfg_fx = true;
 bool g_cfg_hud = true;
 bool g_cfg_knock = true;
 bool g_cfg_smash = true;
-bool g_cfg_melee = true;
+bool g_cfg_melee_peds = true;
+bool g_cfg_melee_cars = true;
 constexpr std::uint32_t kFxAsset = 0x48F634ADu;  // joaat("ent_core")
 constexpr std::uint32_t kFxEffect = 0x25A29163u; // joaat("sp_ent_electric_spark_trail")
 constexpr float kFxR = 0.53f, kFxG = 0.81f, kFxB = 0.98f; // sky blue (written into the colour keyframes)
@@ -4339,8 +4341,9 @@ void melee_tick(const vise::NativeHandle& ped, float step)
     if (self == nullptr)
         return;
     const bool melee = inv.call<bool>(vise::natives::PED::IS_PED_PERFORMING_MELEE_ACTION, ped, -1, 0);
-    if (melee)
+    if (melee && g_cfg_melee_cars)
         melee_props(ped, a, b, seg);
+    if (g_cfg_melee_peds) {
     KnockCand cand[kKnockCandMax];
     const int n = knock_candidates(self, cand);
     for (int i = 0; i < n; ++i) {
@@ -4417,9 +4420,48 @@ void melee_tick(const vise::NativeHandle& ped, float step)
                  ls > 0.0f ? static_cast<double>(lv.z / ls) : 0.0, asked ? "requested" : "REFUSED by the game");
         }
     }
+    }
 }
 
-// bin\quicksilver.ini, section [quicksilver]: fsm, sites, anim, phys, ab, probe (1/0; sites off by default).
+// bin\quicksilver.ini, section [quicksilver]: ExtremeMass, MassMultiplier, ElectricTrail, ShowHud, Knockback, PunchKickCars, PunchKickPeds, Logging.
+bool read_bool(const char* path, const char* key, bool def)
+{
+    char buf[64]{};
+    GetPrivateProfileStringA("quicksilver", key, def ? "true" : "false", buf, sizeof(buf), path);
+    char* semi = std::strchr(buf, ';');
+    if (semi)
+        *semi = 0;
+    char* s = buf;
+    while (*s == ' ' || *s == '\t')
+        ++s;
+    char* e = s + std::strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
+        --e;
+    *e = 0;
+    if (*s == 0)
+        return def;
+    return _stricmp(s, "true") == 0 || _stricmp(s, "yes") == 0 || _stricmp(s, "on") == 0 || std::strcmp(s, "1") == 0;
+}
+
+int read_int(const char* path, const char* key, int def)
+{
+    char buf[64]{};
+    char defbuf[16]{};
+    std::snprintf(defbuf, sizeof(defbuf), "%d", def);
+    GetPrivateProfileStringA("quicksilver", key, defbuf, buf, sizeof(buf), path);
+    char* semi = std::strchr(buf, ';');
+    if (semi)
+        *semi = 0;
+    char* s = buf;
+    while (*s == ' ' || *s == '\t')
+        ++s;
+    char* e = s + std::strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
+        --e;
+    *e = 0;
+    return *s ? std::atoi(s) : def;
+}
+
 void read_config()
 {
     char path[MAX_PATH]{};
@@ -4431,49 +4473,22 @@ void read_config()
     if (slash)
         *slash = 0;
     strncat_s(path, MAX_PATH, "\\quicksilver.ini", _TRUNCATE);
-    g_cfg_fsm = GetPrivateProfileIntA("quicksilver", "fsm", 1, path) != 0;
-    g_cfg_sites = GetPrivateProfileIntA("quicksilver", "sites", 0, path) != 0;
-    g_cfg_clock = GetPrivateProfileIntA("quicksilver", "clock", 0, path) != 0;
-    g_cfg_msdt = GetPrivateProfileIntA("quicksilver", "msdt", 1, path) != 0;
-    g_cfg_runonly = GetPrivateProfileIntA("quicksilver", "runonly", 1, path) != 0;
-    g_cfg_groundfix = GetPrivateProfileIntA("quicksilver", "groundfix", 1, path) != 0;
-    g_cfg_stick = GetPrivateProfileIntA("quicksilver", "stick", 1, path) != 0;
-    g_cfg_copysites = GetPrivateProfileIntA("quicksilver", "copysites", 1, path) != 0;
-    g_cfg_animwin = GetPrivateProfileIntA("quicksilver", "animwin", 1, path) != 0;
-    g_cfg_ptrsites = GetPrivateProfileIntA("quicksilver", "ptrsites", 1, path) != 0;
-    g_cfg_ctx = GetPrivateProfileIntA("quicksilver", "ctx", 1, path) != 0;
-    g_cfg_c3 = GetPrivateProfileIntA("quicksilver", "c3", 1, path) != 0;
-    g_cfg_group = static_cast<int>(GetPrivateProfileIntA("quicksilver", "group", 2, path));
-    g_cfg_entity = GetPrivateProfileIntA("quicksilver", "entity", 1, path) != 0;
-    g_cfg_anim = GetPrivateProfileIntA("quicksilver", "anim", 1, path) != 0;
-    g_cfg_phys = GetPrivateProfileIntA("quicksilver", "phys", 1, path) != 0;
-    g_cfg_contact = GetPrivateProfileIntA("quicksilver", "contact", 1, path) != 0;
-    g_cfg_motion = GetPrivateProfileIntA("quicksilver", "motion", 1, path) != 0;
-    g_cfg_dtwin = GetPrivateProfileIntA("quicksilver", "dtwin", 1, path) != 0;
-    g_cfg_rot = static_cast<int>(GetPrivateProfileIntA("quicksilver", "rot", -1, path));
-    if (g_cfg_rot < -1 || g_cfg_rot > 40)
-        g_cfg_rot = -1;
-    g_cfg_mass = GetPrivateProfileIntA("quicksilver", "mass", 1, path) != 0;
-    g_cfg_massmul = static_cast<int>(GetPrivateProfileIntA("quicksilver", "massmul", 1000, path));
+    g_cfg_mass = read_bool(path, "ExtremeMass", true);
+    g_cfg_massmul = read_int(path, "MassMultiplier", 1000);
     if (g_cfg_massmul < 1)
         g_cfg_massmul = 1;
     if (g_cfg_massmul > kMassMulMax)
         g_cfg_massmul = kMassMulMax;
-    g_cfg_fx = GetPrivateProfileIntA("quicksilver", "fx", 1, path) != 0;
-    g_cfg_hud = GetPrivateProfileIntA("quicksilver", "hud", 1, path) != 0;
-    g_cfg_knock = GetPrivateProfileIntA("quicksilver", "knock", 1, path) != 0;
-    g_cfg_smash = GetPrivateProfileIntA("quicksilver", "smash", 1, path) != 0;
-    g_cfg_melee = GetPrivateProfileIntA("quicksilver", "melee", 1, path) != 0;
-    g_cfg_log = GetPrivateProfileIntA("quicksilver", "log", 0, path) != 0;
-    logf("quicksilver: config fsm %d sites %d anim %d phys %d motion %d dtwin %d group %d entity %d contact %d rot %d "
-         "ctx %d copysites %d clock %d msdt %d runonly %d groundfix %d stick %d "
-         "mass %d massmul %d fx %d hud %d knock %d smash %d melee %d log %d",
-         g_cfg_fsm ? 1 : 0, g_cfg_sites ? 1 : 0, g_cfg_anim ? 1 : 0, g_cfg_phys ? 1 : 0, g_cfg_motion ? 1 : 0,
-         g_cfg_dtwin ? 1 : 0, g_cfg_group, g_cfg_entity ? 1 : 0, g_cfg_contact ? 1 : 0, g_cfg_rot,
-         g_cfg_ctx ? 1 : 0, g_cfg_copysites ? 1 : 0, g_cfg_clock ? 1 : 0, g_cfg_msdt ? 1 : 0,
-         g_cfg_runonly ? 1 : 0, g_cfg_groundfix ? 1 : 0, g_cfg_stick ? 1 : 0,
+    g_cfg_fx = read_bool(path, "ElectricTrail", true);
+    g_cfg_hud = read_bool(path, "ShowHud", true);
+    g_cfg_knock = read_bool(path, "Knockback", true);
+    g_cfg_melee_cars = read_bool(path, "PunchKickCars", true);
+    g_cfg_melee_peds = read_bool(path, "PunchKickPeds", true);
+    g_cfg_log = read_bool(path, "Logging", false);
+    logf("quicksilver: config ExtremeMass %d MassMultiplier %d ElectricTrail %d ShowHud %d Knockback %d "
+         "PunchKickCars %d PunchKickPeds %d Logging %d",
          g_cfg_mass ? 1 : 0, g_cfg_massmul, g_cfg_fx ? 1 : 0, g_cfg_hud ? 1 : 0, g_cfg_knock ? 1 : 0,
-         g_cfg_smash ? 1 : 0, g_cfg_melee ? 1 : 0, g_cfg_log ? 1 : 0);
+         g_cfg_melee_cars ? 1 : 0, g_cfg_melee_peds ? 1 : 0, g_cfg_log ? 1 : 0);
 }
 
 // ------------------------------------------------------------- tick
@@ -5163,7 +5178,7 @@ void VISE_CALL on_tick(void* /*user*/, double dt_seconds)
 
     if (ped.valid()) {
         hand_trail_tick(ped, step);
-        if (g_cfg_melee)
+        if (g_cfg_melee_peds || g_cfg_melee_cars)
             melee_tick(ped, step);
         if (g_cfg_knock)
             knock_tick(ped, step);
