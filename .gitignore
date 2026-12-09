@@ -1,0 +1,12 @@
+/obj/
+*.obj
+*.exp
+*.lib
+*.bak
+/old/
+*.log
+/quicksilver.ini
+/quicksilver_probe.txt
+/release/
+.vs/
+.vscode/
