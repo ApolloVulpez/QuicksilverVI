@@ -14,7 +14,8 @@
 [Controls](#controls) &nbsp;&middot;&nbsp;
 [Install](#install) &nbsp;&middot;&nbsp;
 [Build](#building-from-source) &nbsp;&middot;&nbsp;
-[VISE](#dependency-vise)
+[VISE](#dependency-vise) &nbsp;&middot;&nbsp;
+[Buy me a coffee](https://ko-fi.com/apollovulpez)
 
 </div>
 
