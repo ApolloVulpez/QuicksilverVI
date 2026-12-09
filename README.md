@@ -21,7 +21,7 @@
 
 ---
 
-**QuicksilverVI** is a VISE plugin for **GTA VI 1.0.2.1**. It gives powers to Jason and Lucia by slowing time to **0.05x** while they keeps their real-time movement, animation and physics. Optional abilities add heavy mass, a sky-blue trail, touch ragdoll, smash-through and melee launches.
+**QuicksilverVI** is a VISE plugin for **GTA VI 1.0.2.1**. It gives powers to Jason and Lucia by slowing time to **0.05x** while they keep their real-time movement, animation and physics. Optional abilities add heavy mass, a sky-blue trail, touch ragdoll, smash-through and melee launches.
 
 
 ## Features
