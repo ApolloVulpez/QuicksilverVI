@@ -77,7 +77,7 @@ body:
     id: log
     attributes:
       label: Log
-      description: Set log=1 in quicksilver.ini, reproduce the bug, then paste the matching lines from vise.log.
+      description: Set Logging = true in quicksilver.ini, reproduce the bug, then paste the matching lines from vise.log.
       render: shell
     validations:
       required: false
