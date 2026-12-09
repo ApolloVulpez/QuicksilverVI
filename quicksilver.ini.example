@@ -1,0 +1,39 @@
+[quicksilver]
+; Copy this file to <game>\bin\quicksilver.ini.
+; Every key is optional. These are the defaults.
+
+; Core timing fixes
+fsm=1
+sites=0
+anim=1
+phys=1
+motion=1
+dtwin=1
+group=2
+entity=1
+contact=1
+rot=-1
+ab=0
+probe=0
+ctx=1
+ptrsites=1
+copysites=1
+animwin=1
+c3=1
+clock=0
+msdt=1
+runonly=1
+groundfix=1
+stick=1
+
+; Secondary abilities
+mass=1
+massmul=1000
+fx=1
+hud=1
+knock=1
+smash=1
+melee=1
+
+; Logging: 0 = off (default), 1 = write <game>\bin\vise.log
+log=0

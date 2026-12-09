@@ -1,6 +1,6 @@
 # QuicksilverVI 6.18
 
-Slow motion for GTA VI 1.0.2.1 under the larp / VISE emulator.
+Quicksilver Powers for GTA VI 1.0.2.1 under the larp / VISE emulator.
 
 **A + D-pad Left** (hold A, tap Left) toggles the world to `0.05x`. Jason's own
 movement, animation and physics keep running at real time while everything else
@@ -135,7 +135,7 @@ against the headers in `include\` into `quicksilver.asi`. Close the game, then
 copy it over the installed plugin:
 
 ```
-cp quicksilver.asi "C:/Users/vsile/AppData/Local/CNF-Larp-AMD/bin/plugins/"
+cp quicksilver.asi "<game>/bin/plugins/"
 ```
 
 `include\` is a copy of the VISE SDK headers. `main_v*.cpp.bak` next to
@@ -275,18 +275,25 @@ groundfix=1  solver push-out / launch fixes for his long steps
 stick=1      ground stick (no launching off small bumps)
 mass=1       Jason's mass override while slow-mo is on (6.5)
 massmul=1000 mass multiplier (97 kg -> ~97 t)
-fx=1         looped sky blue electric trail emitter on each hand in slow-mo (6.8, 6.9)
+fx=1         sky blue electric trail on both hands and feet (6.8-6.12)
+hud=1        on-screen speed readout
+knock=1      touched peds go limp (6.13)
+smash=1      break and launch objects ahead (6.14)
+melee=1      strikes launch peds, vehicles and objects (6.17, 6.18)
+log=0        write vise.log (0 = off, no log overhead)
 ```
 
 There is no ini by default, so all of the above is what runs; create the file to
-change a value. `probe=6` reruns the time-source search: hold forward from a
+change a value. `log=0` keeps the log empty until you set it to 1. `probe=6` reruns the time-source search: hold forward from a
 standstill, release at full speed, stand still and hold forward again until the
 log says `DONE`. It writes `bin\quicksilver_probe.txt`. It does **not** reset
 itself, so set `probe=0` (or delete the line) before the next launch.
 
 ## Reading the log
 
-`C:\Users\vsile\AppData\Local\CNF-Larp-AMD\bin\vise.log`
+The log is off by default (`log=0`). Set `log=1` in `quicksilver.ini` to write it.
+
+`<game>\bin\vise.log`
 
 ```
 quicksilver: config ... mass 1 massmul 1000 fx 1

@@ -1,123 +1,13 @@
-// Quicksilver 6.18 - GTA VI 1.0.2.1 (VISE native ASI plugin).
+// QuicksilverVI - Quicksilver Powers for GTA VI 1.0.2.1 (VISE ASI plugin).
 //
-// A + D-pad Left : slow the world to 0.05x (raw XInput; A + RB if XInput is
-// unavailable). Jason's own movement is meant to keep real time.
-// In slow-mo, D-pad Right / D-pad Left (without A): Jason 0.5x faster / slower,
-// from 1x (real time) up, no cap; his factor over the world is 20 x that. Kept until
-// changed (raw XInput only). 6.16: D-pad Down in slow-mo puts it back to 1x.
-// 5.6: in slow-mo Jason never sprints (SET_PED_MAX_MOVE_BLEND_RATIO 2 each tick,
-// cleared when slow-mo ends): run and sprint are one speed, run speed x multiplier
-// (ini runonly=0 turns it off). Ground fix (ini groundfix): see qs_phys_hook.
-// 5.7: his commanded velocity itself ran away (1.15x the measured speed per frame,
-// up to 96 m/s, solver untouched): while slow-mo is on, the controller's horizontal
-// velocity is held to the game's own run speed for his ped (sprint speed with
-// runonly=0), so the anim network's move speed input can't feed it back.
-// 5.7 result: wrong units (the native gave 1.159 m/s for run, his run is ~5.7):
-// he was slow and the multiplier did nothing. Limit removed (hcap2 stays 1e30).
-// 5.8 ground stick: launches come from the controller's ground-normal projection
-// (0xA11290) applied over his long step. Each tick a shape test straight down (him
-// ignored) finds the ground under him and where this step ends; the next contact
-// step caps his vz so the step ends no higher than that ground + his standing
-// height (downhill this pulls him down). Off while jumping / climbing / vaulting /
-// on ladders / swimming, within 0.6 s of X, more than 1 m above the ground, or when
-// the ground ahead differs by more than the step + 0.6 m (ledge, wall). ini stick.
-// 5.9: anim speed apart from movement speed: each D-pad step is +0.1x on his anim
-// (movement +0.5x), i.e. anim = 1 + 0.2 x (speed - 1). Only the anim context dt
-// slot (factor, 0x4EDEBB3 stub) uses it; root motion = delta / that same dt, so
-// his velocity and distance covered still follow the movement speed.
-// 6.0: while slow-mo is on, white text (black outline) at the bottom centre of the
-// game window: his speed multiplier and his real speed in m/s (distance per real
-// second, 0.25 s samples). Own click-through layered window (see hud_main).
-// 6.1: HUD smaller (client height / 64, medium weight, 1 px soft shadow instead of
-// the outline); m/s relative to the world's clock (real m/s / 0.05).
-// 6.2: no ragdoll for Jason while slow-mo is on (SET_PED_CAN_RAGDOLL false every
-// slow-mo tick, true again when slow-mo ends or the plugin unloads).
-// 6.3: with ragdoll merely disabled a car impact played an animated fall (roll):
-// the per-trigger gate 0x4626d50 (ragdoll trigger type via vfunc +8, 0..0x11)
-// never reads the can-ragdoll state, only the blocking flags, so the vehicle
-// impact passed it, could not ragdoll and fell back to an anim. Blocking flags now
-// set every slow-mo tick: SET_RAGDOLL_BLOCKING_FLAGS maps each RBF bit through the
-// table 0x9097100 (copied from .rdata 0x61750C0) to a script config flag or a
-// C06+0x210 bit, e.g. RBF_VEHICLE_IMPACT -> config flag 14 =
-// PCF_DontReactFromVehicleImpact (joaat 0x8E7E4D83), which 0x4626d50 tests for
-// trigger types 11/12. Also PCF_DisableEvasiveDives (229). Cleared on slow-mo off.
-// 6.4: a car contact in slow-mo killed him (and the death ragdoll flung him): the
-// ped impact-damage calculators (0x3BAFCC0 closing speed x k vs vehicles / peds,
-// 0x3BB1880, 0x3BAD050) zero the damage when internal proof bit 2 (or invincible,
-// bit 4) is set. SET_ENTITY_PROOFS maps mask bits through the table 0x61780B0
-// (setter 0x5BF2BC0): 0x08 -> internal bit 2 = collision proof. Added on top of his
-// own proofs (GET_ENTITY_PROOFS 0x3C2FCA0) while slow-mo is on, removed after,
-// only if he did not have it.
-// 6.5: in slow-mo his mass alone makes him hit like a train: his collider
-// (inst+0x20) keeps mass / inverse mass at +0x28 / +0x2C (97 kg for him; the
-// impulse code divides by +0x28, 0x1AE09C2). Only that per-instance pair is scaled
-// while slow-mo is on (ini massmul, default 1000 = ~97 t) and restored to its base
-// it ends (ini mass=0 turns it off); no other ped and no archetype is touched, and
-// no force is applied anywhere.
-// 6.6: white-blue electric arc trail from his hands while he runs in slow-mo.
-// It is drawn natively as additive DRAW_LIGHT_WITH_RANGE points: a jagged arc
-// from each hand's last position to its current one, with short forks and sparks.
-// No PTFX asset or particle native is used, so a missing asset cannot fault the
-// game. Only while slow-mo is on and he is moving; no force, no damage, no
-// collision. ini fx=0 turns it off.
-// 6.7: 6.6's light points did not show (DRAW_LIGHT_WITH_RANGE only lights surfaces) and
-// its PTFX path faulted: REQUEST_NAMED_PTFX_ASSET (hash arg in VI) and looped PTFX call
-// the current script handler (0xA54D90 -> thread+0x378) without a null check, and the
-// VISE tick's thread has none. Now one-shot PTFX only (_TRIGGER_PARTICLE_FX_NON_LOOPED_AT_COORD,
-// no handler use): ent_core / ent_sht_electric_sparks (numLoops 0; the ent_amb_electric_*
-// effects 6.6 used are infinite loops), tinted sky blue, fired every 0.15 m along each
-// hand's path whenever slow-mo is on.
-// 6.8: 6.7's bursts were separate orbs, piled up and lagged. Now one looped emitter per
-// hand bone (sp_ent_electric_spark_trail, rate over distance), started through the
-// ptfx script start 0x2985040 directly (the native's handler step faults from VISE),
-// stopped with 0x2985410 when slow-mo ends or the plugin unloads. World clock.
-// 6.9: sky blue by rewriting the effect's colour keyframes in the loaded ent_core data (the
-// looped tint only multiplied the orange); the smoke ribbon gets 10 bend points per metre of
-// hand travel (spawn over distance) with its width held at its peak. Put back 2 s after
-// slow-mo ends and on unload.
-// 6.10: the sparks are GPU-simulated, so their colour comes from the keyframe texture baked
-// into the asset, not the CPU keyframes 6.9 changed; its two colour slots (or the curve row a
-// slot points at) are written sky blue too, and put back with the rest.
-// 6.11: 6.10's texture write faulted (the texels are gone from guest memory after load) and
-// took the smoke patch down with it. Sparks now get a looped tint of sky / baked orange
-// (0.53, 1.67, 2.91), which only spark_trail's colour behaviour applies (weight +0x1BC).
-// 6.12: the same emitter on both feet too (SKEL_L_FOOT / SKEL_R_FOOT): four in all.
-// 6.13: in slow-mo any ped Jason touches goes limp at once (NM relax via
-// _REQUEST_RAGDOLL_FOR_PED, its ragdoll unblocked first), however slowly he moves.
-// 6.14: in slow-mo he smashes through anything breakable or movable ahead of him (fences,
-// lampposts, chairs, boxes): a probe fan ahead frees, breaks and launches each object first.
-// 6.15: ground stick on every one of his steps in slow-mo, not only steps longer than the
-// game's largest (1/15 s): at the lowest speed his step is ~1/18 s, so it never ran there and
-// solver push-outs (up to 7 m/s up) launched him (air 7-11% of the time). Lets go only 2 m
-// (was 1 m) above standing height.
-// 6.17: in slow-mo his punches, kicks and pushes launch people at the speed of the limb
-// that hit them, measured against the world clock.
-// 6.18: the same for vehicles and objects his limbs hit during a melee action.
-
+// A + D-pad Left: toggle slow motion (A + RB if XInput is missing).
+// D-pad Right / Left: Jason's speed up / down in slow motion.
+// D-pad Down: reset his speed.
 //
-// What the data said (probe 6, 2026-12-08, bin\quicksilver_probe.txt): the game
-// clock in ms (timeset 0xABBEF40+0) steps his locomotion ramp; no dt read does.
-// The clock feeds it through a clock-derived dt: 0x5388910 (his task tree, ctx
-// comp2C) takes dt = (clock - [comp2C+0x32C]) x 0.001 for the comp2C+0x1FD0
-// locomotion controller 0x6F7060, whose approach ramps and spring filters go to
-// the blackboard -> anim network -> root motion -> his commanded velocity.
+// In slow motion Jason runs in real time while the world crawls. Optional
+// effects (hand and feet trails, touch ragdoll, smash, melee) are set in the ini.
+// See README.md for the keys.
 //
-// 5.4: the game clock is left alone (5.3 gave his contexts a clock running ahead
-// and moved the world's clock up to it when slow-mo ended: world timers expired at
-// once, and stamps compared across contexts broke his melee). Instead the
-// clock-delta -> seconds constants in his functions (mssites.inc, 10 sites: the
-// x0.001 at 0x5388936 and the same pattern in his motion / comp2C / heading code)
-// read the constant x his time scale in his windows or with his object in the
-// tested register: elapsed game ms then converts to his real seconds. Per-frame dt
-// sites use this frame's exact ratio (his dt / game clock ms this frame), so the
-// clock's whole-ms steps do not jitter his dt. Stamps stay world clock values.
-// On top of the 5.0-5.2 levers: his dt (x20) in the dt stubs, his anim dt
-// (0x4EDEBB3) and his collider physics dt.
-//
-// ini (bin\quicksilver.ini [quicksilver]): msdt=0 turns the 5.4 sites off; clock=1
-// brings back 5.3's per-context clock (without its exit jump; not recommended).
-// Probe 6 stays in the binary for reference (probe=6).
-
 #include <vise_game.hpp>
 
 #include <windows.h>
@@ -229,9 +119,11 @@ struct State {
 
 State g_state{};
 
+bool g_cfg_log = false;
+
 void logf(const char* fmt, ...)
 {
-    if (g_state.host.get() == nullptr)
+    if (!g_cfg_log || g_state.host.get() == nullptr)
         return;
     char buf[512]{};
     va_list args;
@@ -820,49 +712,15 @@ std::uint64_t g_mass_col = 0;  // [inst+0x20]
 float g_mass_base = 0.0f;      // collider mass before the override
 float g_mass_inv = 0.0f;       // ... and its inverse (collider +0x2C)
 float g_mass_applied = 0.0f;   // the scaled value we last wrote (0 = none)
-// 6.8: a looped electric trail emitter on each hand while slow-mo is on.
-// sp_ent_electric_spark_trail (ent_core, numLoops -1) holds spark_trail (rate over time),
-// smoke_trail and spark_trail_wide, which spawns 80-150 particles per metre moved (rate
-// over distance), so the moving hand leaves its particles behind. The effect runs on
-// the world's clock like every other effect (the particles linger in slow-mo).
-// _START_PTFX_LOOPED_ON_ENTITY_BONE cannot be called from the VISE tick: its resource
-// step (0x3C22EE0) registers the effect with the current script's handler, which is null
-// there (0xA54D90 -> thread+0x378). The start itself is the resource constructor's call
-// 0x2985040 (no handler use); we call it directly and stop our own ids with 0x2985410
-// (the resource's destroy), so nothing is left registered with any script.
-// 6.9: the effect is really spark_trail (sparks) + smoke_trail (the ribbon); spark_trail_wide
-// belongs to another effect. The looped colour tint multiplies the particle colours, so the
-// sparks stayed orange; now the colour keyframes themselves are rewritten in the loaded
-// ent_core data while slow-mo is on (and for 2 s after, while its last particles die), then
-// put back. Layout (live-checked): effect rule (0x18AC660(hash)) +0x38 events / +0x40 count;
-// event +0x50 emitter rule, +0x58 particle rule; particle rule +0x188 behaviours / +0x190
-// count; ptxu_Colour = KFPs at +0x00 emissive, +0x40 rgba (0xE7851995), +0x80 rgba
-// (0xC1444D14); KFP +0x10 entries, +0x18 u16 count, +0x1A u16 cap, +0x30 property hash;
-// entry 0x20 bytes, (time, 1/dt, 0, 0, value xyzw). Keyframes are read live (no baked table).
-// smoke_trail spawns over time only (15/s falling to 0 per 0.25 s emitter loop = under one
-// point per real second in slow-mo: the "web" segments); its empty spawn-over-distance KFP
-// (emitter +0x80) gets one entry of our own, kFxSmokePerMetre points per metre the hand moves
-// (no time involved: world clock untouched), and its size-scalar KFP (emitter +0x180, 0 ->
-// 100 -> 0 over each emitter loop) is held at its peak so the added points are not zero-width.
-// 6.10: the sparks stayed orange because spark_trail is a GPU-simulated particle rule: the GPU
-// never reads the CPU keyframes, it samples a keyframe texture baked into the asset (particle
-// rule +0x1B8 -> texture object: +0x18 data, +0x38 u16 width 16, +0x3A u16 height; RGBA16F,
-// row pitch 0x100). Rows 0-1 are one texel per keyframe property at a fixed slot (checked on
-// all 696 rules of ent_core_amb: slot 14 = rgba 0xE7851995, slot 15 = rgba 0xC1444D14). A
-// one-key property stores its value in the slot; a curve stores (0xFFFF, 0xFFFF, -, (row +
-// 0.5) / height) and its 16 samples over life in that row. spark_trail: slot 14 -> row 5
-// (1, 0.486, 0.337, a), slot 15 = white. Those texels get sky blue rgb (alpha kept) and go
-// back with the keyframes. smoke_trail is CPU-simulated (no texture), so its keyframes worked.
-// 6.10 result: dead end. After load the texture object's +0x18 holds a handle
-// (0x40000000_01000C04, an index), not a pointer; the physical segment that held the texels
-// is zeroed (only the GPU copy is left). The write faulted and aborted the rest of the patch
-// (the smoke lost its points again).
-// 6.11: the sparks are tinted instead. ptxu_Colour slot 5 (0x55A43B0) builds the per-emitter
-// colour as floats: rgb *= lerp(1, inst tint, beh+0x1BC), tint = effect inst +0x300, set
-// unclamped by SET_PARTICLE_FX_LOOPED_COLOUR (0x4E90470). beh+0x1BC is 1.0 on spark_trail and
-// 0 on smoke_trail, so only the sparks take it. Tint = (sky / baked orange - 1) / weight + 1
-// per channel, from the rule's own (CPU copy of the) colour keyframe: (0.53, 1.67, 2.91).
+// Hand trail: looped ent_core spark emitter on both hands and feet.
+// It is started and stopped directly, because the script-handler path is
+// null in the VISE tick. 6.11 tints the sparks sky blue.
+//
 bool g_cfg_fx = true;
+bool g_cfg_hud = true;
+bool g_cfg_knock = true;
+bool g_cfg_smash = true;
+bool g_cfg_melee = true;
 constexpr std::uint32_t kFxAsset = 0x48F634ADu;  // joaat("ent_core")
 constexpr std::uint32_t kFxEffect = 0x25A29163u; // joaat("sp_ent_electric_spark_trail")
 constexpr float kFxR = 0.53f, kFxG = 0.81f, kFxB = 0.98f; // sky blue (written into the colour keyframes)
@@ -910,18 +768,6 @@ float g_fx_retry = 0.0f;          // a failed start is retried after 1 s
 bool g_fx_logged = false;
 bool g_fx_fail_logged = false;
 std::uint64_t g_fx_bursts = 0;    // emitters started (diag)
-// 6.13: in slow-mo anyone Jason touches goes limp at once (NM relax), however slowly he moves.
-// The game's own player-impact ragdoll needs a minimum impact speed, so slow contacts only
-// pushed or bumped them. Each tick: walk the ped pool (entity pools [0xABBE7C0 + type * 8],
-// ped type 3: +0x00 base, +0x08 u32 stride 0x100, +0x0C u32 capacity, +0x28 u32 slot words,
-// in use when (word & [+0x30]) == [+0x30]); entity +0x70 packed position (0x4DC3790 unpacks:
-// float x/y/z + int16 32 m sectors), +0x9C id. Peds within 2 m get a script handle (0x1FBBAC0,
-// mode 2 creates one) and count as touched if IS_ENTITY_TOUCHING_ENTITY says so (bounds
-// overlap test 0x154EDC0) or their centre is within 0.7 m of his (capsules in contact). A
-// touched ped that is not already ragdolling gets SET_PED_CAN_RAGDOLL true, its ragdoll
-// blocking flags cleared, and _REQUEST_RAGDOLL_FOR_PED (handler 0x4BD49E0 -> 0x4BE4600) with
-// request {joaat("relax") 0x4349E22B, min ms, max ms}: a CTaskNMRelax given through a ped event.
-// The knock-back is his own body (1000x mass) pushing the limp ped. Not put back.
 constexpr std::uintptr_t kRvaEntityPools = 0xABBE7C0;
 constexpr int kPedPoolType = 3;
 constexpr std::uintptr_t kRvaUnpackPos = 0x4DC3790;      // (const packed16*, float out[4])
@@ -940,16 +786,6 @@ struct KnockRecent {
     float left; // real seconds before this ped may be requested again
 };
 KnockRecent g_knock_recent[32]{}; // a request lands on a later frame: don't repeat it meanwhile
-// 6.14: in slow-mo he smashes through whatever can break or move, like a car. A ped running
-// into a fixed prop (fence, lamppost, bin, chair) neither breaks nor uproots it - prop breaking
-// and uprooting come from vehicle impacts - so he stopped dead however fast and heavy he was.
-// Each tick a fan of synchronous LOS probes (3 heights x 3 lateral offsets, him ignored) sweeps
-// ahead along his horizontal velocity, 3 of his steps out. An object hit that is not attached
-// to anything gets FREEZE_ENTITY_POSITION false, SET_ENTITY_DYNAMIC true,
-// BREAK_ALL_OBJECT_FRAGMENT_BONES (handler 0x4C1D0B0: no-op unless it is a frag), ACTIVATE_PHYSICS
-// and his velocity (world units: it flies off at his speed in the slowed world), before he gets
-// there; the probe then goes on past it. Map, peds and vehicles end a probe. Broken-off pieces
-// are objects of their own and get the same when a probe meets them.
 constexpr int kSmashRows = 3, kSmashCols = 3;
 constexpr float kSmashZ[kSmashRows] = {-0.75f, -0.25f, 0.45f}; // m from his coords (pelvis height)
 constexpr float kSmashSide[kSmashCols] = {-0.3f, 0.0f, 0.3f};   // m across his path
@@ -965,19 +801,6 @@ struct SmashRecent {
     float left; // real seconds before this object is launched again
 };
 SmashRecent g_smash_recent[64]{}; // launched once, then his own body (1000x mass) carries it
-// 6.17: in slow-mo his punches, kicks and pushes launch people. His animation runs on real
-// time, so a strike that looks normal moves 20x faster than anything in the world, but the
-// game's hit reaction knows nothing of that. Each tick: both hands and both feet are sampled
-// (GET_ENTITY_BONE_INDEX_BY_NAME with the joaat bone hashes, as the trail uses, then
-// GET_WORLD_POSITION_OF_ENTITY_BONE (entity, index)); a limb's velocity is its displacement
-// over the real tick. While IS_PED_PERFORMING_MELEE_ACTION(him, -1, 0) (handler 0x4BD1300 ->
-// 0x4BE73C0: flags as int16 < 0 = any action of his melee task), a limb whose path this tick
-// passes through a nearby ped's body (0.4 m around its centre line, 1.0 m below to 0.9 m above
-// its coords) is a hit: the ped's ragdoll is unblocked and requested (NM relax, as 6.13) and,
-// on each of the first 3 ticks it is ragdolling, SET_ENTITY_VELOCITY gives it the striking
-// limb's velocity in world units: its fastest sample in the last 0.15 s / the world's scale
-// (0.05), so the body leaves at the speed the limb is seen moving. Limb contacts outside a
-// melee action are only counted (diag "free"), to tell whether pushes are melee actions.
 constexpr int kHitLimbs = 4;
 constexpr float kHitRadius = 0.4f;   // m: victim body around its centre line
 constexpr float kHitBelow = 1.0f;    // m below its coords (pelvis) to its feet
@@ -1277,15 +1100,6 @@ bool install_fsm_hook()
     return patch_site(g_fsm_patch, site, 8, code);
 }
 
-// ------------------------------------------------------------- per-site dt redirect
-//
-// Every game system that read the global game dt (or 1/dt) while it was
-// processing Jason in the 3.1 probe run is listed in sites.inc. Each read is
-// replaced by a jump to a stub that compares the register that held his
-// object at that site against his object's address range: inside it, the
-// instruction reads the real-time dt (game dt / time scale) instead; outside
-// it (everyone else), the original global. The ranges are refreshed every
-// tick and are empty while the slow-mo is off.
 
 struct SiteDef {
     std::uint32_t rva;
@@ -1560,18 +1374,6 @@ void remove_site_patches()
     thaw_threads(g_freeze);
 }
 
-// ------------------------------------------------------------- per-entity anim dt
-//
-// Every entity has its own anim update context X (the job item whose +8 is the
-// entity's update node, whose first qword is the entity). 0x4EDEBA0 runs X's
-// frame: it copies the dt it was handed (X+0x190) to X+0x1C0, and every anim
-// phase of that entity reads X+0x1C0 (0x4E74890, 0x556DEB0, 0x50BC930,
-// 0x2BA91A0 -> 0x4EECDC0, 0x50BE640 for the clip players in comp 0x1C).
-// The patch at 0x4EDEBB3 (vmovss xmm6,[rcx+0x190]) multiplies that dt by the
-// real-time factor when [rcx+8] is Jason's node. 4.1 matched X alone, but his
-// node has five contexts of this type (node+0xB8..+0xD8, 0x1C8 apart), one per
-// anim phase set; only X's phases went real-time, the rest (incl. the visible
-// pose) stayed on game time. Every other entity takes the original instruction.
 
 constexpr std::uintptr_t kAnimCtxSiteRva = 0x04EDEBB3u;
 constexpr std::uint8_t kAnimCtxBytes[8] = {0xC5, 0xFA, 0x10, 0xB1, 0x90, 0x01, 0x00, 0x00};
@@ -1653,24 +1455,6 @@ std::uint8_t* install_anim_patch(std::uint8_t* p, std::uint8_t* end)
     return p;
 }
 
-// ------------------------------------------------------------- per-collider physics dt
-//
-// Jason's ground speed is a velocity (7.2 m/s game time) that his collider turns
-// into displacement in its position integrator, vtable +0x118 = 0x4447040
-// (collider, &dt4, ...): pos += vel * dt, orientation += angvel * dt, then
-// 0x53E8D30 copies the result to the physics inst (+0x50..0x8F), which syncs to
-// the ped (0x236800 -> 0x506E300 -> 0x1A5F20). Its only caller for his collider
-// is 0x237250 (from the post-sim 0x50F2B70), which copies the step dt to the
-// stack right before the virtual call:
-//     0x23777B  vmovdqa xmm0,[rbp]         ; dt4 of this substep
-//     0x237780  lea rdx,[rsp+0xC0]
-//     0x237788  mov rcx,rsi / vmovdqa [rdx],xmm0 / call [rax+0x118]
-// The patch jumps to a stub that replays those two instructions and, when
-// [rsi+8] is Jason's inst, calls qs_phys_hook(collider, &dt4) which multiplies
-// the copy by the real-time factor (velocity stays real, so collisions and
-// momentum are normal). While he is airborne the gravity part of each step's
-// change to his vertical velocity (collider+0xD8) is scaled the same way, so a
-// jump keeps its real-time arc instead of going 20x higher.
 
 std::uint64_t resolve_phys(std::uint64_t ped);
 
@@ -1691,20 +1475,6 @@ int g_air_have = 0;
 float g_air_dvz = 0.0f;
 int g_air_n = 0;
 
-// 5.6 ground fix. His step (f x game dt) goes far past the largest step the game
-// itself ever takes (frame dt is clamped to 1/15 s, 0x6159EC0): ~0.33 s at 7.5x and
-// 21 fps. The world's solver runs once per frame and resolves the whole long step at
-// once, so a bump's push-out lifts him for a whole long step (launch), and solver
-// speed-ups reach the anim network as move speed (comp2C+0x1490 = |horizontal phys
-// vel|, 0x3C92130) -> root motion -> his commanded velocity (log: cmd 1.2x move
-// speed per frame, up to 108 m/s). Only while his step is longer than the game's
-// largest, after the solver and before the integrator:
-//  - the solver may slow or turn his horizontal velocity, not raise its size above
-//    what the controller set;
-//  - upward velocity the solver added above the controller's (non-negative) vz is
-//    scaled by largest step / his step: a push-out moves him as far as it would in
-//    a normal frame.
-// Landing (downward velocity stopped) and the controller's own vz are untouched.
 constexpr std::uintptr_t kStepMaxRva = 0x06159EC0u; // vminss frame dt clamp in the timer (0x2226833)
 float g_step_max = 1.0f / 15.0f;           // the game's frame dt clamp (read from 0x6159EC0 at load)
 bool g_cfg_groundfix = true;
@@ -1908,14 +1678,6 @@ std::uint8_t* install_phys_patch(std::uint8_t* p, std::uint8_t* end)
     return p;
 }
 
-// Rotation inside the integrator (0x4447040), with dt4 already scaled by the
-// stub above:
-//     0x4447440  vmulps xmm3,xmm15,xmm2    ; angvel * dt  -> rotation vector
-//     0x4447444  vxorps xmm2,xmm2,xmm2
-// The ped controller (0xA10C00 -> 0x398ED0 -> SetAngVelocity) sets an angular
-// velocity that is a per-step heading change, so a 20x step overshoots every
-// frame and he spins. For his collider the rotation vector is multiplied by
-// rot_mul4 (= rot / factor), which brings it back to the plain game step.
 constexpr std::uintptr_t kRotSiteRva = 0x04447440u;
 constexpr std::uint8_t kRotBytes[8] = {0xC5, 0x80, 0x59, 0xDA, 0xC5, 0xE8, 0x57, 0xD2};
 PatchRecord g_rot_patch{};
@@ -1965,19 +1727,6 @@ std::uint8_t* install_rot_patch(std::uint8_t* p, std::uint8_t* end)
     return p;
 }
 
-// Contacts. The ped controller (0xA10C00 -> 0x398ED0) sets his collider
-// velocity once per frame, then the constraint solver (0x322D41 -> 0x4BAF269 ->
-// 0x5032B50 / 0x5033080) works on that velocity in place at the game step, then
-// the integrator moves him with the scaled step. The solver predicted 1/f of the
-// distance he really covers, so contacts with peds and walls never held. While
-// the fix is on, his horizontal velocity (+0xD0, and the +0x150 copy taken right
-// after) is multiplied by f at the end of 0x398ED0:
-//     0x399287  vmovaps xmm6,[rsp+0x40]   (xmm6 is dead until this restore)
-//     0x39928D  add rsp,0x58
-// and qs_phys_hook divides it again before the integrator. 4.3 scaled only the
-// horizontal part: a slope or kerb contact turned the scaled horizontal speed into
-// unscaled vertical speed and launched him. 4.4 scales all three components
-// (gravity is already in the controller's velocity, see the motion patch).
 constexpr std::uintptr_t kContactSiteRva = 0x00399287u;
 constexpr std::uint8_t kContactBytes[6] = {0xC5, 0xF8, 0x28, 0x74, 0x24, 0x40};
 PatchRecord g_contact_patch{};
@@ -2073,16 +1822,6 @@ std::uint8_t* install_contact_patch(std::uint8_t* p, std::uint8_t* end)
     return p;
 }
 
-// 5.5: his speed cap. The collider max speed (getter 0x51EE9B0(rcx = archetype = [inst+8], rdx = out vec4):
-// archetype +0x64 or 150 m/s) clamps his velocity in the solver's impulse step (collider vt+0xF0 0x2C5D30, at
-// 0x2C5E64 / 0x2C5F75) while the contact window has it in game units (x factor): the cap was 150 / factor m/s
-// real, so above 1x his legs sped up but his speed stayed at ~7.5 m/s (log: move speed = 150 / factor).
-// Every call of the getter goes through a stub: for his archetype ([jphys+8]) the cap is x phys_factor (his
-// real units again), anything else jumps straight to the getter.
-//   entry: mov rax,[jphys]; test rax,rax; jz J; cmp rcx,[rax+8]; jne J
-//   F:     push rbx; sub rsp,0x20; mov rbx,rdx; call getter; vbroadcastss xmm1,[phys_factor];
-//          vmulps xmm0,xmm1,[rbx]; vmovups [rbx],xmm0; add rsp,0x20; pop rbx; ret   (unwind info registered)
-//   J:     jmp getter
 constexpr std::uintptr_t kSpeedCapRva = 0x051EE9B0u;
 constexpr std::uint32_t kSpeedCapCalls[] = {
     0x001E4A3Fu, 0x001E4B50u, 0x002C5E64u, 0x002C5F75u, 0x002E170Au, 0x003342C1u, 0x003990CCu,
@@ -2182,43 +1921,10 @@ std::uint8_t* install_speedcap_patch(std::uint8_t* p, std::uint8_t* end)
     return p;
 }
 
-// Motion. Each ped's motion/physics update 0x3BE2840 (-> vt+0x40 = 0x3C9AB60:
-// desired velocity / angular velocity from the motion tasks (0x3C95620,
-// 0x50C0F10 -> 0x448850 -> 0x527F200), the ground follow, in-air gravity on the
-// commanded vz, timers) gets its dt from 0x6BD1664, a copy of the game dt that
-// only this call reads:
-//     0x395D73B  vmovss xmm1,[rip -> 0x6BD1664]
-//     0x395D743  mov rcx,rsi                ; rsi+8 = ped | flags
-// On game dt the turn command was (heading error / game step), clamped to the
-// ped's max turn rate -> his turning stayed at slow-mo rate (4.3), and x20 on the
-// integrator overshot (4.2 spin); acceleration and step-up ran on game time too.
-// For Jason the stub multiplies the dt by the factor, so the commands come out in
-// real units and the integrator runs them with the real step (rotation too).
-// 4.5: with the window exit installed, the Jason branch also opens the dt window
-// (jdt / jinv / jthread, see below) and the other-ped branch closes a window this
-// thread left open.
 constexpr std::uintptr_t kMotionSiteRva = 0x0395D73Bu;
 constexpr std::uintptr_t kMotionDtRva = 0x06BD1664u;
 PatchRecord g_motion_patch{};
 
-// ------------------------------------------------------------- dt window (4.5)
-//
-// 4.4 gave his motion update (0x3BE2840, called at 0x395D746) the scaled dt, but
-// most of it reads the game dt / 1/dt globals directly: task physics 0x67400
-// (blend ramps 0x55B9140, desired velocity / acceleration ramp 0x448850 ->
-// 0x449220), 0x527F447 (angular velocity), 0x14A7734 (vt+0x448), 0x4FC3B75,
-// 0x3CA1C7E / 0x3CA250A. So his start-up acceleration still ran on game time.
-// The motion stub opens a window for the calling thread (jthread = its id from
-// TEB+0x48, jdt / jinv = his dt and 1/dt); the exit patch on the call's return
-// (0x395D74B) closes it. Every rip-relative read of the two globals in the exe
-// (kDtSites, 1355) jumps to a stub that reads jdt / jinv on the window's thread
-// and the globals on every other thread / outside the window.
-// 4.6: 4.5's motion window saw only two global reads (0x67400 once per update,
-// 0x44A2B5), and the start-up ramp stayed. A second window (jthread2) covers
-// his task tree FSM updates (0x5281FA0 entered through qs_fsm_hook for trees
-// with [tree+8] == his ped; the call returns at 0x5281F0D for his tree types,
-// 0x44BD91 for the other tree family): the global dt reads of every task in
-// his trees then read his real dt too.
 PatchRecord g_dtwin_exit{};
 
 void emit_tid(std::uint8_t*& p) // mov eax,gs:[0x48] (TEB ClientId.UniqueThread)
@@ -2293,19 +1999,6 @@ std::uint8_t* emit_ts_fill(std::uint8_t* p, std::uint8_t* end)
     return p;
 }
 
-// push rax; pushfq; mov eax,gs:[0x48]; cmp eax,[jthread]; je M; cmp eax,[jthread2]; je F;
-// cmp eax,[jthread3]; je G; cmp eax,[jthread4]; je E; cmp qword gs:[tls],0; jne A; jmp T
-// E/A/G/F/M: inc [cnt_*]; C: (timeset sites: fill the shadow) popfq; pop rax; <insn -> his value>; jmp back
-// T (5.2): cmp byte [tflag],0; je other; inc [cnt_test]; jmp C      (only with a test flag)
-// other: popfq; pop rax; <insn -> original>; jmp back
-// which: 0 dt -> jdt, 1 1/dt -> jinv, 2 lea / wide read of the timeset -> the shadow timeset (5.0), filled
-// from the game's with dt / 1/dt replaced (the fill never touches the dt / 1/dt bytes themselves),
-// 3 the timer's dt copy -> jdt, 4 its 1/dt copy -> jinv, 5 its game time in seconds -> tsec (his clock, 5.3),
-// 6 the game clock ms / previous ms and 8 the dt in ms -> the shadow timeset (5.3),
-// 9 a clock-delta -> seconds constant -> msk[pad & 15] (the constant x his time scale, 5.4)
-// cx (5.1): outside the windows, cmp <reg>,[lo[obj]]; jb T; cmp <reg>,[hi[obj]]; jae T; X: inc [cnt_ctx]; jmp C
-// (reg rax: his rax is at [rsp+8] after push rax / pushfq)
-// cnt: motion, task tree, group, entity, anim phase, his context, test frame (7)
 std::uint8_t* emit_dt_stub(std::uint8_t* p, const DtSite& s, std::uintptr_t site, const std::uintptr_t* cnt,
                            const DtCtx* cx, std::uintptr_t tflag)
 {
@@ -2697,24 +2390,6 @@ void set_rot_mul()
         m = static_cast<float>(rot) / g_factor;
     logf("quicksilver: rotation step x%d of the game step", rot);
 }
-// 4.7: his per-ped update group. The job runner 0x25706F0 (job: [+0] group,
-// [+8] pre node, [+0x10] dt, [+0x14..+0x25] pass masks and flags; read only)
-// runs each node of a group with the job's dt in xmm1: his task trees (the FSM
-// update's dt is this one), his per-ped control (0x485C60) and, through the
-// group vtable +0x18 (0x486050), 123 global dt reads. 4.6 put only the FSM on
-// real time; the rest of the group, incl. the locomotion state that drives the
-// anim's root motion (his velocity), kept game time: the start-up ramp ran 20x
-// long. The wrapper matches his group ([group] == the 0x63CBE70 vtable,
-// [group+0x738] == his ped), runs the runner on a stack copy of the job with
-// dt x grp_mul and opens a third dt window (jthread3) around the call, so every
-// global dt read under it reads his dt too. Other groups run on the original
-// job; a window this thread holds is closed around them (work stealing).
-//   push rbx; push rsi; push rdi; sub rsp,0x60   (copy at [rsp+0x20], 0x28 bytes)
-//   ebx = tid; esi = [jthread3]; rdi = job
-//   his group: copy, scale, jdt/jinv, [jthread3] = tid; call tramp(copy)
-//   other:     if esi == tid: [jthread3] = 0; call tramp(job)
-//   restore:   esi == tid ? [jthread3] = tid : ([jthread3] == tid ? 0 : keep)
-//   tramp:     push rsi; push rdi; push rbp; push rbx; sub rsp,0x28; jmp runner+8
 constexpr std::uintptr_t kGroupRunRva = 0x025706F0u;
 constexpr std::uintptr_t kGroupVtRva = 0x063CBE70u;
 constexpr std::uint8_t kGroupRunBytes[8] = {0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28};
@@ -3303,19 +2978,6 @@ constexpr SlotExitDef kFsmExits[2] = {
 PatchRecord g_fsm_exit[2];
 bool g_dtwin_fsm_ok = false;
 
-// ------------------------------------------------------------- anim phase window (5.0)
-//
-// 0x4EDEBA0 runs an entity's anim context X (the 4.1 patch at 0x4EDEBB3 gives
-// Jason's X his real dt) by handing five phase callbacks to the job system
-// (0x74780): 0x4E74890, 0x556DEB0, 0x50BC930, 0x2BA91A0, 0x4F80E40, each called
-// with rcx = X, on worker threads. No dt window covered those threads, so a
-// global dt read under them (virtual node updates the static scan cannot follow)
-// stayed on game time. The ten lea's in 0x4EDEBA0 that load the callbacks now
-// load wrappers: when [X+8] is his node, the wrapper sets a TLS flag around the
-// callback and every dt stub treats the flag as a window.
-//   W: mov rax,[rcx+8]; cmp rax,[rip+anim_node]; je J; jmp [rip+orig]     (leaf)
-//   J: push rbx; sub rsp,0x20; mov rbx,gs:[tls]; mov qword gs:[tls],1; inc [win5_open];
-//      call [rip+orig]; mov gs:[tls],rbx; add rsp,0x20; pop rbx; ret       (unwind info registered)
 struct AnimLeaDef {
     std::uint32_t rva;
     std::uint8_t pre[3];
@@ -3426,18 +3088,6 @@ std::uint8_t* install_anim_window(std::uint8_t* p, std::uint8_t* end)
     return p;
 }
 
-// ------------------------------------------------------------- time source test frames (5.2)
-//
-// 5.1 put every dt read with his object in a register on real time and the
-// start-up ramp still ran on game time (~6.5 m/s^2 of game time). The timer
-// also copies the game dt, 1/dt and the game time in seconds to a block at
-// 0xABCE278 that no stub covered (62 reads, copysites.inc), and readers may
-// take time from the clock or from the other scaled timesets. The timer hook
-// applies one test per frame at the frame's start, requested by the probe:
-// the flagged stub sites read his dt (x20) for that one frame (for everyone),
-// or the game clock jumps by 19 frames' worth of ms, or the other scaled
-// timesets run x20 for one frame. The probe compares his commanded speed three
-// frames later with its pre-test slope: the test that steps it holds the source.
 enum : int { kTNone = 0, kTSites = 1, kTClock = 2, kTAlt = 3 };
 constexpr std::uintptr_t kAltTimesets[3] = {0x0AB5D010u, 0x074FA558u, 0x0856C6B4u};
 std::atomic<int> g_treq{0};               // test for the next frame (probe -> hook)
@@ -3872,17 +3522,6 @@ std::uint64_t find_anim_ctx(const PlayerInfo& p)
     return 0;
 }
 
-// ------------------------------------------------------------- per-entity timestep (5.0)
-//
-// Entity component 3 (getter 0x4E371C0, pool [0xABBEEE8]+0x30, constructor 0xB27030)
-// carries a per-entity timestep at +0x54. About twenty functions take it in place
-// of the global dt:
-//     call 0x4E371C0; lea rcx,[rax+0x54]; test rax,rax; lea rdx,[game dt]; cmovne rdx,rcx; vmovss x,[rdx]
-// e.g. 0x2DB5BC0 runs a task tree (0x529E990) on it, 0x9E5CE0 under the move speed
-// update 0x3C92130, 0x109BD30, 0x611DE0, 0x308F90. It is a stored copy, so no dt
-// window reaches it. Its writer is not known yet: a hardware write watch on his
-// comp3+0x54 scales the value right after every write that stores the game dt,
-// so all of its readers see his real dt (the probe logs the writer).
 std::atomic<std::uint32_t> g_c3_scaled{0};
 std::atomic<std::uint32_t> g_c3_skipped{0};
 float g_c3_last_raw = 0.0f;
@@ -6065,16 +5704,6 @@ void ramp_probe_tick(float speed)
     }
 }
 
-// probe=3: ramp hunter (4.8). While he stands in slow-mo, every float of his
-// memory graph (ped, components, physics, his entity update node and its
-// anim contexts, 3 pointer levels) that keeps changing after the stop has
-// settled is marked idle. On a start from rest the correlation capture runs
-// for kRampPass0S: every other float is correlated with his speed tick by tick;
-// the kRampTop best (at most 3 per block) are kept and, while he keeps moving
-// (this run or later ones), the first kRampWatch that are not known derived
-// values are write-watched, 4 per phase, for the writers' code and stacks. The
-// next start from rest records their curves. The report is written when the
-// watches are done and again at the end.
 template <typename T>
 T* valloc(std::size_t n)
 {
@@ -6476,14 +6105,6 @@ void ramp_hunt_tick(float speed, double step)
 }
 
 
-// ---- probe 4 (4.9): his anim blackboard. Each frame of a start his commanded velocity
-// leads his measured move speed by the gain, and physics passes it straight through:
-// the gain enters between the move speed (fed to the network as blackboard params by
-// 0x3C92130) and the network's mover output. The blackboard is a per-entity hash table
-// (0x4E6EA40(entity id) + 0x40; groups of 16: 16 control bytes, then 16 x {u64 key,
-// u32 value, u32 flags}; group count [+0x2570], table [+0x2580]) written by 0x17C310 and
-// siblings. Snapshot every entry each tick during a start from rest, rank what ramps,
-// write-watch the best non-copies of speed for their writers (keyed by caller).
 constexpr int kBbMaxKeys = 2048;
 constexpr int kBbMap = 8192;
 constexpr int kBbTicks = 600;
@@ -7529,14 +7150,20 @@ void read_config()
     if (g_cfg_massmul > kMassMulMax)
         g_cfg_massmul = kMassMulMax;
     g_cfg_fx = GetPrivateProfileIntA("quicksilver", "fx", 1, path) != 0;
+    g_cfg_hud = GetPrivateProfileIntA("quicksilver", "hud", 1, path) != 0;
+    g_cfg_knock = GetPrivateProfileIntA("quicksilver", "knock", 1, path) != 0;
+    g_cfg_smash = GetPrivateProfileIntA("quicksilver", "smash", 1, path) != 0;
+    g_cfg_melee = GetPrivateProfileIntA("quicksilver", "melee", 1, path) != 0;
+    g_cfg_log = GetPrivateProfileIntA("quicksilver", "log", 0, path) != 0;
     logf("quicksilver: config fsm %d sites %d anim %d phys %d motion %d dtwin %d group %d entity %d contact %d rot %d "
          "ab %d probe %d ctx %d copysites %d clock %d msdt %d runonly %d groundfix %d stick %d "
-         "mass %d massmul %d fx %d",
+         "mass %d massmul %d fx %d hud %d knock %d smash %d melee %d log %d",
          g_cfg_fsm ? 1 : 0, g_cfg_sites ? 1 : 0, g_cfg_anim ? 1 : 0, g_cfg_phys ? 1 : 0, g_cfg_motion ? 1 : 0,
          g_cfg_dtwin ? 1 : 0, g_cfg_group, g_cfg_entity ? 1 : 0, g_cfg_contact ? 1 : 0, g_cfg_rot, g_cfg_ab ? 1 : 0,
          g_cfg_probe, g_cfg_ctx ? 1 : 0, g_cfg_copysites ? 1 : 0, g_cfg_clock ? 1 : 0, g_cfg_msdt ? 1 : 0,
          g_cfg_runonly ? 1 : 0, g_cfg_groundfix ? 1 : 0, g_cfg_stick ? 1 : 0,
-         g_cfg_mass ? 1 : 0, g_cfg_massmul, g_cfg_fx ? 1 : 0);
+         g_cfg_mass ? 1 : 0, g_cfg_massmul, g_cfg_fx ? 1 : 0, g_cfg_hud ? 1 : 0, g_cfg_knock ? 1 : 0,
+         g_cfg_smash ? 1 : 0, g_cfg_melee ? 1 : 0, g_cfg_log ? 1 : 0);
 }
 
 // ------------------------------------------------------------- tick
@@ -8018,14 +7645,6 @@ void stick_tick(const vise::NativeHandle& ped)
     g_stick_valid.store(1, std::memory_order_release);
     ++g_stick_pub;
 }
-// ------------------------------------------------------------- 6.0 speed HUD
-//
-// VISE's DX12 overlay is off (vise.ini enable_overlay=false) and the C ABI has no HUD
-// draw call, so like vise-menu this is our own window: top-most, layered, click-through,
-// never activated, on its own thread. GDI draws the text into a 32-bit DIB (outline pass
-// and text pass, grayscale AA), the two masks become premultiplied white-on-black-outline
-// pixels, UpdateLayeredWindow shows them. Shown only while slow-mo is on and a window of
-// the game process has focus. on_tick feeds the numbers (no natives on this thread).
 std::atomic<int> g_hud_on{0};
 std::atomic<float> g_hud_mul{1.0f};
 std::atomic<float> g_hud_mps{0.0f};
@@ -8349,6 +7968,8 @@ DWORD WINAPI hud_main(void*)
 
 void hud_start()
 {
+    if (!g_cfg_hud)
+        return;
     if (g_hud_thread != nullptr)
         return;
     g_hud_quit.store(0);
@@ -8484,7 +8105,8 @@ void VISE_CALL on_tick(void* /*user*/, double dt_seconds)
         mass_guard(true);
     if (g_state.slow && ped.valid())
         stick_tick(ped);
-    hud_tick(ped);
+    if (g_cfg_hud)
+        hud_tick(ped);
     if (g_state.slow && ped.valid())
         measure(ped, speed, step);
     probe_tick(speed, step);
@@ -8494,9 +8116,12 @@ void VISE_CALL on_tick(void* /*user*/, double dt_seconds)
 
     if (ped.valid()) {
         hand_trail_tick(ped, step);
-        melee_tick(ped, step);
-        knock_tick(ped, step);
-        smash_tick(ped, step);
+        if (g_cfg_melee)
+            melee_tick(ped, step);
+        if (g_cfg_knock)
+            knock_tick(ped, step);
+        if (g_cfg_smash)
+            smash_tick(ped, step);
     }
     set_time_scale(kSlowScale);
 
