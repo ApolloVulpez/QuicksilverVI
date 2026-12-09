@@ -38,12 +38,14 @@
 
 ## Controls
 
-| Action | Input |
-| :--- | :--- |
-| Toggle slow motion | Hold **A**, tap **D-pad Left**.|
-| Raise Jason's speed | **D-pad Right** (0.5x steps) |
-| Lower Jason's speed | **D-pad Left** |
-| Reset Jason's speed | **D-pad Down** |
+| Action | Keyboard | Gamepad |
+| :--- | :--- | :--- |
+| Toggle slow motion | **E** | Hold **A**, tap **D-pad Left** |
+| Raise Jason's speed | **T** | **D-pad Right** (0.5x steps) |
+| Lower Jason's speed | **G** | **D-pad Left** |
+| Reset Jason's speed | **Y** | **D-pad Down** |
+
+The speed keys work only while slow motion is on. The keyboard and gamepad controls are customizable in `quicksilver.ini`. The mod reads the keyboard directly from Windows, with `GetAsyncKeyState` and a low-level keyboard hook. The runner does not need to pass these keys to the game. Custom gamepad bindings apply only when XInput is available. If a key still does nothing, set `Logging = true`, restart the game, press the key, and look for `quicksilver: keyboard hook installed` and `quicksilver: keyboard raw ...` in `vise.log`. Only the installed `CNF-Larp-AMD\bin\quicksilver.ini` has `Logging = true` for this check; the repo `quicksilver.ini` keeps `false`. Set the installed copy back to `false` when the keys work. If a game action uses the same key, change it in the ini.
 
 
 ## Install
@@ -51,10 +53,9 @@
 Quicksilver is a VISE plugin. **Install VISE for your runner first.** This repo does not include the VISE runtime.
 
 1. Download the current build: [`quicksilver.asi`](quicksilver.asi).
-2. Put it in the VISE `plugins` folder next to your runner `.exe`:
-
-3. Optional: copy `quicksilver.ini.example` to `quicksilver.ini` in the folder above `plugins\` (usually `bin\`, next to `vise.ini`). The plugin reads the file from there. With no file, the defaults run.
-4. Launch the game. VISE's `vise.log` should list `quicksilver.asi` under loaded plugins. With `log=1`, the plugin also writes `Quicksilver 0.1.0: loaded`.
+2. Put it in the VISE `plugins` folder next to your runner `.exe` (for example, `CNF-Larp-AMD\bin\plugins\quicksilver.asi`).
+3. Optional: copy `quicksilver.ini` to the folder above `plugins\` (usually `bin\`, next to `vise.ini`). The plugin reads the file from there. With no file, the defaults run.
+4. Launch the game. VISE's `vise.log` should list `quicksilver.asi` under loaded plugins. With `Logging = true`, the plugin also writes `Quicksilver 0.1.0: loaded`.
 
 ### Updating
 
@@ -65,6 +66,30 @@ Quicksilver is a VISE plugin. **Install VISE for your runner first.** This repo 
 
 ## Configuration
 
+The controls are set in the `[quicksilver]` section of `quicksilver.ini`.
+
+### Keyboard
+
+| Setting | Default | Action |
+| :--- | :--- | :--- |
+| `ActivateKey` | `E` | Turn slow motion on or off |
+| `SpeedUpKey` | `T` | Raise the speed by 0.5x while slow motion is on |
+| `SpeedDownKey` | `G` | Lower the speed by 0.5x while slow motion is on |
+| `SpeedResetKey` | `Y` | Reset the speed to 1x while slow motion is on |
+
+Use one letter or number, `F1` to `F24`, an arrow key, or a named key such as `Space`, `Enter`, `Esc`, `Tab`, `Shift`, `Ctrl` or `Alt`.
+
+### Gamepad
+
+| Setting | Default | Action |
+| :--- | :--- | :--- |
+| `ActivateButton` | `A` | Button to hold for the activation chord |
+| `ActivateTapButton` | `DpadLeft` | Button to tap while `ActivateButton` is held |
+| `SpeedUpButton` | `DpadRight` | Raise the speed by 0.5x while slow motion is on |
+| `SpeedDownButton` | `DpadLeft` | Lower the speed by 0.5x while slow motion is on |
+| `SpeedResetButton` | `DpadDown` | Reset the speed to 1x while slow motion is on |
+
+Use `A`, `B`, `X`, `Y`, `LB`, `RB`, `Back`, `Start`, `DpadLeft`, `DpadRight`, `DpadUp`, `DpadDown`, `LS` or `RS`. The other settings are in the same file. Every key is optional. Custom gamepad bindings apply only when XInput is available.
 
 ## Building from source
 

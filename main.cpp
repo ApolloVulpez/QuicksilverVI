@@ -1,6 +1,6 @@
 // QuicksilverVI - Quicksilver Powers for GTA VI 1.0.2.1 (VISE ASI plugin).
 //
-// A + D-pad Left: toggle slow motion (A + RB if XInput is missing).
+// A + D-pad Left: toggle slow motion.
 // D-pad Right / Left: Jason's speed up / down in slow motion.
 // D-pad Down: reset his speed.
 //
@@ -54,9 +54,6 @@ constexpr std::uintptr_t kCompPoolsRva = 0x0ABBEEE8u;     // ped ECS: {base,size
 constexpr std::uintptr_t kFsmUpdateRva = 0x05281FA0u;     // task FSM update(dt in xmm3)
 constexpr std::uint8_t kFsmPrologue[8] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54};
 
-constexpr std::uint32_t kActionSprint = 0x8FFC75D6u; // INPUT_SPRINT (A)
-constexpr std::uint32_t kActionCover = 0xDE794E3Eu;  // INPUT_COVER  (RB)
-
 constexpr DWORD kSetDrCode = 0xE0515301u;
 constexpr int kMaxComps = 128;
 constexpr std::uint64_t kPedSize = 0x100; // entity pool stride: the next entity starts at +0x100
@@ -93,6 +90,82 @@ void logf(const char* fmt, ...)
     va_end(args);
     if (n > 0)
         g_state.host.log(VISE_LOG_INFO, std::string_view(buf));
+}
+
+std::atomic<bool> g_ll_key_down[256]{};
+std::atomic<HHOOK> g_ll_key_hook{nullptr};
+std::atomic<DWORD> g_ll_key_thread{0};
+std::atomic<bool> g_ll_key_started{false};
+
+LRESULT CALLBACK keyboard_hook_proc(int code, WPARAM wparam, LPARAM lparam)
+{
+    if (code == HC_ACTION) {
+        const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
+        if (kb != nullptr && kb->vkCode < 256) {
+            if (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN)
+                g_ll_key_down[kb->vkCode].store(true, std::memory_order_relaxed);
+            else if (wparam == WM_KEYUP || wparam == WM_SYSKEYUP)
+                g_ll_key_down[kb->vkCode].store(false, std::memory_order_relaxed);
+        }
+    }
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+DWORD WINAPI keyboard_hook_thread(LPVOID)
+{
+    g_ll_key_thread.store(GetCurrentThreadId());
+    const HHOOK hook = SetWindowsHookExA(WH_KEYBOARD_LL, keyboard_hook_proc,
+                                         reinterpret_cast<HINSTANCE>(&__ImageBase), 0);
+    g_ll_key_hook.store(hook);
+    if (hook == nullptr) {
+        logf("quicksilver: keyboard hook not installed (error %lu)", GetLastError());
+        g_ll_key_started.store(false);
+        g_ll_key_thread.store(0);
+        return 0;
+    }
+    logf("quicksilver: keyboard hook installed");
+    MSG msg{};
+    while (GetMessageA(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+    UnhookWindowsHookEx(hook);
+    g_ll_key_hook.store(nullptr);
+    g_ll_key_thread.store(0);
+    g_ll_key_started.store(false);
+    return 0;
+}
+
+void keyboard_hook_start()
+{
+    if (g_ll_key_started.exchange(true))
+        return;
+    const HANDLE thread = CreateThread(nullptr, 0, keyboard_hook_thread, nullptr, 0, nullptr);
+    if (thread == nullptr) {
+        g_ll_key_started.store(false);
+        logf("quicksilver: keyboard hook thread not started (error %lu)", GetLastError());
+    } else {
+        CloseHandle(thread);
+    }
+}
+
+void keyboard_hook_stop()
+{
+    const DWORD thread = g_ll_key_thread.load();
+    if (thread != 0)
+        PostThreadMessageA(thread, WM_QUIT, 0, 0);
+    const HHOOK hook = g_ll_key_hook.load();
+    if (hook != nullptr)
+        UnhookWindowsHookEx(hook);
+}
+
+bool key_down(int vk)
+{
+    if (vk <= 0 || vk >= 256)
+        return false;
+    if ((GetAsyncKeyState(vk) & 0x8000) != 0)
+        return true;
+    return g_ll_key_down[vk].load(std::memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------- memory utils
@@ -440,6 +513,29 @@ bool g_cfg_knock = true;
 bool g_cfg_smash = true;
 bool g_cfg_melee_peds = true;
 bool g_cfg_melee_cars = true;
+int g_cfg_key_activate = 'E'; // keyboard VK codes from the ini
+int g_cfg_key_speed_up = 'T';
+int g_cfg_key_speed_down = 'G';
+int g_cfg_key_reset = 'Y';
+constexpr WORD kPadDpadUp = 0x0001;
+constexpr WORD kPadDpadDown = 0x0002;
+constexpr WORD kPadDpadLeft = 0x0004;
+constexpr WORD kPadDpadRight = 0x0008;
+constexpr WORD kPadStart = 0x0010;
+constexpr WORD kPadBack = 0x0020;
+constexpr WORD kPadLS = 0x0040;
+constexpr WORD kPadRS = 0x0080;
+constexpr WORD kPadLB = 0x0100;
+constexpr WORD kPadRB = 0x0200;
+constexpr WORD kPadA = 0x1000;
+constexpr WORD kPadB = 0x2000;
+constexpr WORD kPadX = 0x4000; // jump
+constexpr WORD kPadY = 0x8000;
+WORD g_cfg_pad_activate = kPadA;
+WORD g_cfg_pad_activate_tap = kPadDpadLeft;
+WORD g_cfg_pad_speed_up = kPadDpadRight;
+WORD g_cfg_pad_speed_down = kPadDpadLeft;
+WORD g_cfg_pad_speed_reset = kPadDpadDown;
 constexpr std::uint32_t kFxAsset = 0x48F634ADu;  // joaat("ent_core")
 constexpr std::uint32_t kFxEffect = 0x25A29163u; // joaat("sp_ent_electric_spark_trail")
 constexpr float kFxR = 0.53f, kFxG = 0.81f, kFxB = 0.98f; // sky blue (written into the colour keyframes)
@@ -4423,7 +4519,9 @@ void melee_tick(const vise::NativeHandle& ped, float step)
     }
 }
 
-// bin\quicksilver.ini, section [quicksilver]: ExtremeMass, MassMultiplier, ElectricTrail, ShowHud, Knockback, PunchKickCars, PunchKickPeds, Logging.
+// bin\quicksilver.ini, section [quicksilver]: ExtremeMass, MassMultiplier, ElectricTrail, ShowHud, Knockback,
+// PunchKickCars, PunchKickPeds, Logging, ActivateKey, SpeedUpKey, SpeedDownKey, SpeedResetKey, ActivateButton,
+// ActivateTapButton, SpeedUpButton, SpeedDownButton, SpeedResetButton.
 bool read_bool(const char* path, const char* key, bool def)
 {
     char buf[64]{};
@@ -4462,6 +4560,164 @@ int read_int(const char* path, const char* key, int def)
     return *s ? std::atoi(s) : def;
 }
 
+int key_from_name(const char* s)
+{
+    if (s[0] != 0 && s[1] == 0) {
+        const SHORT vk = VkKeyScanA(s[0]);
+        if (vk != -1)
+            return vk & 0xFF;
+    }
+    static const struct {
+        const char* name;
+        int vk;
+    } kNames[] = {
+        {"SPACE", VK_SPACE}, {"ENTER", VK_RETURN}, {"RETURN", VK_RETURN}, {"ESC", VK_ESCAPE},
+        {"ESCAPE", VK_ESCAPE}, {"TAB", VK_TAB}, {"BACKSPACE", VK_BACK}, {"INSERT", VK_INSERT},
+        {"DELETE", VK_DELETE}, {"DEL", VK_DELETE}, {"HOME", VK_HOME}, {"END", VK_END},
+        {"PAGEUP", VK_PRIOR}, {"PGUP", VK_PRIOR}, {"PAGEDOWN", VK_NEXT}, {"PGDN", VK_NEXT},
+        {"UP", VK_UP}, {"DOWN", VK_DOWN}, {"LEFT", VK_LEFT}, {"RIGHT", VK_RIGHT},
+        {"SHIFT", VK_SHIFT}, {"CTRL", VK_CONTROL}, {"CONTROL", VK_CONTROL}, {"ALT", VK_MENU},
+        {"CAPSLOCK", VK_CAPITAL}, {"NUMLOCK", VK_NUMLOCK}, {"SCROLLLOCK", VK_SCROLL},
+        {"PAUSE", VK_PAUSE}, {"PRINTSCREEN", VK_SNAPSHOT}, {"PRTSC", VK_SNAPSHOT},
+        {"SEMICOLON", VK_OEM_1}, {"EQUAL", VK_OEM_PLUS}, {"EQUALS", VK_OEM_PLUS},
+        {"COMMA", VK_OEM_COMMA}, {"MINUS", VK_OEM_MINUS}, {"PERIOD", VK_OEM_PERIOD},
+        {"SLASH", VK_OEM_2}, {"BACKSLASH", VK_OEM_5}, {"LBRACKET", VK_OEM_4},
+        {"RBRACKET", VK_OEM_6}, {"QUOTE", VK_OEM_7}, {"TILDE", VK_OEM_3},
+        {"NUMPLUS", VK_ADD}, {"NUMMINUS", VK_SUBTRACT}, {"NUMMULTIPLY", VK_MULTIPLY},
+        {"NUMDIVIDE", VK_DIVIDE}, {"NUMDECIMAL", VK_DECIMAL},
+    };
+    for (const auto& k : kNames)
+        if (_stricmp(s, k.name) == 0)
+            return k.vk;
+    if ((s[0] == 'F' || s[0] == 'f') && s[1] != 0) {
+        char* end = nullptr;
+        const long n = std::strtol(s + 1, &end, 10);
+        if (end != nullptr && *end == 0 && n >= 1 && n <= 24)
+            return VK_F1 + static_cast<int>(n) - 1;
+    }
+    if (!_strnicmp(s, "NUM", 3)) {
+        const char* p = s + 3;
+        if (!_strnicmp(p, "PAD", 3))
+            p += 3;
+        if (p[0] >= '0' && p[0] <= '9' && p[1] == 0)
+            return VK_NUMPAD0 + (p[0] - '0');
+    }
+    return 0;
+}
+
+void key_name(int vk, char* out, size_t n)
+{
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
+        std::snprintf(out, n, "%c", vk);
+        return;
+    }
+    const UINT scan = MapVirtualKeyA(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);
+    if (scan != 0 && GetKeyNameTextA(static_cast<LONG>(scan) << 16, out, static_cast<int>(n)) > 0)
+        return;
+    std::snprintf(out, n, "VK 0x%02X", static_cast<unsigned>(vk));
+}
+
+int read_key(const char* path, const char* key, const char* def_name, int def_vk)
+{
+    char buf[64]{};
+    GetPrivateProfileStringA("quicksilver", key, def_name, buf, sizeof(buf), path);
+    char* semi = std::strchr(buf, ';');
+    if (semi)
+        *semi = 0;
+    char* s = buf;
+    while (*s == ' ' || *s == '\t')
+        ++s;
+    char* e = s + std::strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
+        --e;
+    *e = 0;
+    if (*s == 0)
+        return def_vk;
+    const int vk = key_from_name(s);
+    return vk != 0 ? vk : def_vk;
+}
+
+WORD pad_button_from_name(const char* s)
+{
+    static const struct {
+        const char* name;
+        WORD mask;
+    } kNames[] = {
+        {"A", kPadA}, {"B", kPadB}, {"X", kPadX}, {"Y", kPadY},
+        {"LB", kPadLB}, {"RB", kPadRB}, {"BACK", kPadBack}, {"START", kPadStart},
+        {"DPADLEFT", kPadDpadLeft}, {"DPADRIGHT", kPadDpadRight},
+        {"DPADUP", kPadDpadUp}, {"DPADDOWN", kPadDpadDown},
+        {"LS", kPadLS}, {"RS", kPadRS},
+    };
+    for (const auto& k : kNames)
+        if (_stricmp(s, k.name) == 0)
+            return k.mask;
+    return 0;
+}
+
+const char* pad_button_name(WORD mask)
+{
+    switch (mask) {
+    case kPadA:
+        return "A";
+    case kPadB:
+        return "B";
+    case kPadX:
+        return "X";
+    case kPadY:
+        return "Y";
+    case kPadLB:
+        return "LB";
+    case kPadRB:
+        return "RB";
+    case kPadBack:
+        return "Back";
+    case kPadStart:
+        return "Start";
+    case kPadDpadLeft:
+        return "DpadLeft";
+    case kPadDpadRight:
+        return "DpadRight";
+    case kPadDpadUp:
+        return "DpadUp";
+    case kPadDpadDown:
+        return "DpadDown";
+    case kPadLS:
+        return "LS";
+    case kPadRS:
+        return "RS";
+    }
+    return "?";
+}
+
+WORD read_pad_button(const char* path, const char* key, const char* def_name, WORD def)
+{
+    char buf[64]{};
+    GetPrivateProfileStringA("quicksilver", key, def_name, buf, sizeof(buf), path);
+    char* semi = std::strchr(buf, ';');
+    if (semi)
+        *semi = 0;
+    char* s = buf;
+    while (*s == ' ' || *s == '\t')
+        ++s;
+    char* e = s + std::strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
+        --e;
+    *e = 0;
+    if (*s == 0)
+        return def;
+    const WORD mask = pad_button_from_name(s);
+    return mask != 0 ? mask : def;
+}
+
+bool key_pressed(int vk, bool& prev)
+{
+    const bool down = key_down(vk);
+    const bool pressed = down && !prev;
+    prev = down;
+    return pressed;
+}
+
 void read_config()
 {
     char path[MAX_PATH]{};
@@ -4485,10 +4741,29 @@ void read_config()
     g_cfg_melee_cars = read_bool(path, "PunchKickCars", true);
     g_cfg_melee_peds = read_bool(path, "PunchKickPeds", true);
     g_cfg_log = read_bool(path, "Logging", false);
+    g_cfg_key_activate = read_key(path, "ActivateKey", "E", 'E');
+    g_cfg_key_speed_up = read_key(path, "SpeedUpKey", "T", 'T');
+    g_cfg_key_speed_down = read_key(path, "SpeedDownKey", "G", 'G');
+    g_cfg_key_reset = read_key(path, "SpeedResetKey", "Y", 'Y');
+    g_cfg_pad_activate = read_pad_button(path, "ActivateButton", "A", kPadA);
+    g_cfg_pad_activate_tap = read_pad_button(path, "ActivateTapButton", "DpadLeft", kPadDpadLeft);
+    g_cfg_pad_speed_up = read_pad_button(path, "SpeedUpButton", "DpadRight", kPadDpadRight);
+    g_cfg_pad_speed_down = read_pad_button(path, "SpeedDownButton", "DpadLeft", kPadDpadLeft);
+    g_cfg_pad_speed_reset = read_pad_button(path, "SpeedResetButton", "DpadDown", kPadDpadDown);
+    char k_activate[32]{}, k_up[32]{}, k_down[32]{}, k_reset[32]{};
+    key_name(g_cfg_key_activate, k_activate, sizeof(k_activate));
+    key_name(g_cfg_key_speed_up, k_up, sizeof(k_up));
+    key_name(g_cfg_key_speed_down, k_down, sizeof(k_down));
+    key_name(g_cfg_key_reset, k_reset, sizeof(k_reset));
     logf("quicksilver: config ExtremeMass %d MassMultiplier %d ElectricTrail %d ShowHud %d Knockback %d "
-         "PunchKickCars %d PunchKickPeds %d Logging %d",
+         "PunchKickCars %d PunchKickPeds %d Logging %d ActivateKey %s SpeedUpKey %s SpeedDownKey %s "
+         "SpeedResetKey %s ActivateButton %s ActivateTapButton %s SpeedUpButton %s SpeedDownButton %s "
+         "SpeedResetButton %s",
          g_cfg_mass ? 1 : 0, g_cfg_massmul, g_cfg_fx ? 1 : 0, g_cfg_hud ? 1 : 0, g_cfg_knock ? 1 : 0,
-         g_cfg_melee_cars ? 1 : 0, g_cfg_melee_peds ? 1 : 0, g_cfg_log ? 1 : 0);
+         g_cfg_melee_cars ? 1 : 0, g_cfg_melee_peds ? 1 : 0, g_cfg_log ? 1 : 0, k_activate, k_up, k_down,
+         k_reset, pad_button_name(g_cfg_pad_activate), pad_button_name(g_cfg_pad_activate_tap),
+         pad_button_name(g_cfg_pad_speed_up), pad_button_name(g_cfg_pad_speed_down),
+         pad_button_name(g_cfg_pad_speed_reset));
 }
 
 // ------------------------------------------------------------- tick
@@ -4548,18 +4823,14 @@ struct RawPadState {
 };
 using PadGetStateFn = DWORD(WINAPI*)(DWORD, RawPadState*);
 
-constexpr WORD kPadDpadLeft = 0x0004;
-constexpr WORD kPadDpadRight = 0x0008;
-constexpr WORD kPadDpadDown = 0x0002;
-constexpr WORD kPadA = 0x1000;
-constexpr WORD kPadX = 0x4000; // jump
 PadGetStateFn g_pad_get = nullptr;
 bool g_pad_tried = false;
 DWORD g_pad_slot = 4; // 4 = none found yet
 ULONGLONG g_pad_scan = 0;
-bool g_pad_left_prev = false;
-bool g_pad_right_prev = false;
-bool g_pad_down_prev = false;
+bool g_pad_activate_prev = false;
+bool g_pad_up_prev = false;
+bool g_pad_lower_prev = false;
+bool g_pad_reset_prev = false;
 
 // 5.5: his factor changed (D-pad in slow-mo). The stubs read the factor from the shared slots; these are the
 // slots written once at install, the rest (factor, phys_factor, jdt / jinv, his ms scale) follow g_factor
@@ -4609,8 +4880,7 @@ bool pad_buttons(WORD& out)
                 break;
             }
         }
-        if (g_pad_get == nullptr)
-            logf("quicksilver: no XInput, chord falls back to A + RB");
+
     }
     if (g_pad_get == nullptr)
         return false;
@@ -5072,6 +5342,30 @@ void hud_stop()
     }
 }
 
+void change_speed(int dir)
+{
+    const float m = dir == 0 ? kSpeedMin
+                    : dir > 0 ? g_speed_mul + kSpeedStep
+                              : (std::max)(g_speed_mul - kSpeedStep, kSpeedMin);
+    if (m == g_speed_mul)
+        return;
+    g_speed_mul = m;
+    apply_speed_mul();
+    logf("quicksilver: Jason speed %.1fx real time (%.0fx the world), anim %.1fx",
+         static_cast<double>(g_speed_mul), static_cast<double>(g_factor), static_cast<double>(g_anim_mul));
+}
+
+void toggle_slow()
+{
+    g_state.slow = !g_state.slow;
+    g_state.cooldown = kChordLock;
+    clear_time_scale_lock();
+    set_time_scale(g_state.slow ? kSlowScale : 1.0f);
+    if (!g_state.slow)
+        dtwin_top();
+    logf("quicksilver: slow world %s at %.2fx", g_state.slow ? "ON" : "OFF", static_cast<double>(kSlowScale));
+}
+
 void VISE_CALL on_tick(void* /*user*/, double dt_seconds)
 {
     if (dt_seconds <= 0.0 || !g_state.inv.ready())
@@ -5082,52 +5376,77 @@ void VISE_CALL on_tick(void* /*user*/, double dt_seconds)
     if (g_state.cooldown > 0.0)
         g_state.cooldown -= step;
 
+    static bool prev_activate = false;
+    static bool prev_speed_up = false;
+    static bool prev_speed_down = false;
+    static bool prev_speed_reset = false;
+    const bool key_activate = key_pressed(g_cfg_key_activate, prev_activate);
+    const bool key_speed_up = key_pressed(g_cfg_key_speed_up, prev_speed_up);
+    const bool key_speed_down = key_pressed(g_cfg_key_speed_down, prev_speed_down);
+    const bool key_speed_reset = key_pressed(g_cfg_key_reset, prev_speed_reset);
+    const bool raw_activate = key_down(g_cfg_key_activate);
+    const bool raw_speed_up = key_down(g_cfg_key_speed_up);
+    const bool raw_speed_down = key_down(g_cfg_key_speed_down);
+    const bool raw_speed_reset = key_down(g_cfg_key_reset);
+    static bool key_raw_logged = false;
+    const bool key_any = raw_activate || raw_speed_up || raw_speed_down || raw_speed_reset;
+    if (g_cfg_log && key_any && !key_raw_logged) {
+        DWORD fg_pid = 0;
+        const HWND fg = GetForegroundWindow();
+        if (fg != nullptr)
+            GetWindowThreadProcessId(fg, &fg_pid);
+        logf("quicksilver: keyboard raw E %d T %d G %d Y %d, foreground pid %lu, plugin pid %lu",
+             raw_activate ? 1 : 0, raw_speed_up ? 1 : 0, raw_speed_down ? 1 : 0, raw_speed_reset ? 1 : 0,
+             static_cast<unsigned long>(fg_pid), static_cast<unsigned long>(GetCurrentProcessId()));
+    }
+    key_raw_logged = key_any;
+
     WORD pad = 0;
-    bool a_down = false, chord_key = false, right_key = false, down_key = false;
+    bool a_down = false, chord_key = false, up_key = false, lower_key = false, reset_key = false;
     if (pad_buttons(pad)) {
-        a_down = (pad & kPadA) != 0;
+        a_down = (pad & g_cfg_pad_activate) != 0;
         if ((pad & kPadX) != 0)
             g_jump_t = g_state.time;
-        const bool left = (pad & kPadDpadLeft) != 0;
-        const bool right = (pad & kPadDpadRight) != 0;
-        chord_key = left && !g_pad_left_prev;
-        right_key = right && !g_pad_right_prev;
-        g_pad_left_prev = left;
-        g_pad_right_prev = right;
-        const bool down = (pad & kPadDpadDown) != 0;
-        down_key = down && !g_pad_down_prev;
-        g_pad_down_prev = down;
-    } else {
-        a_down = g_state.inv.call<bool>(vise::natives::PAD::IS_CONTROL_PRESSED, 0, kActionSprint);
-        chord_key = a_down && g_state.inv.call<bool>(vise::natives::PAD::IS_CONTROL_JUST_PRESSED, 0, kActionCover);
+        const bool tap = (pad & g_cfg_pad_activate_tap) != 0;
+        const bool up = (pad & g_cfg_pad_speed_up) != 0;
+        const bool lower = (pad & g_cfg_pad_speed_down) != 0;
+        const bool reset = (pad & g_cfg_pad_speed_reset) != 0;
+        chord_key = tap && !g_pad_activate_prev;
+        up_key = up && !g_pad_up_prev;
+        lower_key = lower && !g_pad_lower_prev;
+        reset_key = reset && !g_pad_reset_prev;
+        g_pad_activate_prev = tap;
+        g_pad_up_prev = up;
+        g_pad_lower_prev = lower;
+        g_pad_reset_prev = reset;
     }
+    if (key_activate && g_state.cooldown <= 0.0)
+        toggle_slow();
     if (!a_down)
         g_state.latched = false;
     if (a_down && !g_state.latched && g_state.cooldown <= 0.0) {
         if (chord_key) {
-            g_state.slow = !g_state.slow;
             g_state.latched = true;
-            g_state.cooldown = kChordLock;
-            clear_time_scale_lock();
-            set_time_scale(g_state.slow ? kSlowScale : 1.0f);
-            if (!g_state.slow)
-                dtwin_top();
-            logf("quicksilver: slow world %s at %.2fx", g_state.slow ? "ON" : "OFF",
-                 static_cast<double>(kSlowScale));
+            toggle_slow();
         }
     }
-    // 5.5: in slow-mo, D-pad Right / Left alone: his speed +/- 0.5x (A + Left stays the toggle)
-    // 6.16: D-pad Down alone: back to 1x
-    if (g_state.slow && g_pad_get != nullptr && (right_key || down_key || (chord_key && !a_down))) {
-        const float m = down_key    ? kSpeedMin
-                        : right_key ? g_speed_mul + kSpeedStep
-                                    : (std::max)(g_speed_mul - kSpeedStep, kSpeedMin);
-        if (m != g_speed_mul) {
-            g_speed_mul = m;
-            apply_speed_mul();
-            logf("quicksilver: Jason speed %.1fx real time (%.0fx the world), anim %.1fx", static_cast<double>(g_speed_mul),
-                 static_cast<double>(g_factor), static_cast<double>(g_anim_mul));
-        }
+    // 5.5: in slow-mo, the speed buttons change his speed in 0.5x steps.
+    // The activation chord's hold button keeps the toggle separate from the speed down button.
+    if (g_state.slow && g_pad_get != nullptr) {
+        if (reset_key)
+            change_speed(0);
+        else if (up_key)
+            change_speed(1);
+        else if (lower_key && !a_down)
+            change_speed(-1);
+    }
+    if (g_state.slow) {
+        if (key_speed_reset)
+            change_speed(0);
+        else if (key_speed_up)
+            change_speed(1);
+        else if (key_speed_down)
+            change_speed(-1);
     }
 
     float speed = 0.0f;
@@ -5226,6 +5545,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     set_time_scale(1.0f);
 
     read_config();
+    keyboard_hook_start();
     g_veh = AddVectoredExceptionHandler(1, &veh_handler);
     if (!install_fsm_hook())
         api.log(VISE_LOG_INFO, "Quicksilver: task FSM hook not installed");
@@ -5270,6 +5590,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     if (vise_handle_valid(g_state.tick))
         g_state.host.unregister_tick(g_state.tick);
     hud_stop();
+    keyboard_hook_stop();
     mass_off(); // put Jason's mass back before anything is unloaded
     fx_stop_all();
     fx_patch_shutdown(); // ent_core's keyframes back as they were
