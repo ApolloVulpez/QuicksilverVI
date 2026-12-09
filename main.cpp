@@ -60,8 +60,6 @@ constexpr DWORD kSetDrCode = 0xE0515301u;
 constexpr int kMaxComps = 128;
 constexpr std::uint64_t kPedSize = 0x100; // entity pool stride: the next entity starts at +0x100
 constexpr int kPhaseTicks = 6;
-constexpr double kAbWindow = 5.0;  // real seconds per A/B window
-constexpr double kAbEnd = 10.0;    // two windows: full fix, physics only
 
 struct State {
     vise::Host host{nullptr};
@@ -73,48 +71,10 @@ struct State {
     bool latched = false;
     double cooldown = 0.0;
     double time = 0.0;
-    double diag_timer = -1.0;
-    bool have_probe = false;
-    float px = 0.0f;
-    float py = 0.0f;
-    double pt = 0.0;
-    float real = 0.0f;
-    double slow_time = 0.0; // real seconds since the slow-mo went on
-    int ab_phase = -1;      // A/B window index while it runs
     bool anim_on = false;   // anim fix applied this tick
     bool phys_on = false;   // physics fix applied this tick
     bool air = false;       // jumping / falling / in the air
     bool phys_blocked = false; // ragdoll or in a vehicle: physics fix held off
-    // measurements (per 5 s window)
-    int win = -1;
-    double win_t = 0.0;
-    float win_dist = 0.0f;
-    float win_speed = 0.0f;
-    int win_n = 0;
-    int win_flips = 0;
-    float win_turn = 0.0f;
-    int win_air = 0;
-    std::uint64_t win_gh0 = 0; // ground fix counters at window start
-    std::uint64_t win_gv0 = 0;
-    std::uint32_t win_hc0 = 0; // speed limit hits at window start
-    bool have_last = false;
-    float lx = 0.0f, ly = 0.0f, lheading = 0.0f;
-    int leg_sign = 0;
-    int bone_l = -2, bone_r = -2; // bone indices (-2 = not looked up, -1 = by id)
-    bool legs_ok = false;
-    std::uint64_t win_hits0 = 0, win_grav0 = 0, win_cs0 = 0, win_ct0 = 0, win_dtr0 = 0, win_dtr1 = 0;
-    std::uint32_t win_wo0 = 0, win_ws0 = 0, win_fo0 = 0, win_go0 = 0, win_eo0 = 0;
-    std::uint64_t win_dtr2 = 0, win_dtr3 = 0;
-    std::uintptr_t comp2c = 0; // his comp 0x2C (+0x1490 move speed {value, unit, gait}, +0x1540 desired)
-    std::uintptr_t comp32 = 0; // his comp 0x32 (+0x620 commanded velocity, +0x630 commanded angular velocity)
-    float win_cmdturn = 0.0f;  // sum of |commanded yaw rate|
-    // probe
-    bool probe_done = false;
-    int moving_ticks = 0;
-    int probe_stage = 0;
-    int probe_phase = -1;
-    int probe_tick = 0;
-    DWORD tick_tid = 0;
 };
 
 State g_state{};
@@ -170,12 +130,10 @@ std::uintptr_t find_image_base()
     return found;
 }
 
-// ------------------------------------------------------------- .pdata unwind
+// ------------------------------------------------------------- image headers
 
-const RUNTIME_FUNCTION* g_pdata = nullptr;
-std::size_t g_pdata_count = 0;
 
-bool init_pdata()
+bool init_image_size()
 {
     const std::uintptr_t base = g_state.image_base;
     IMAGE_DOS_HEADER dos{};
@@ -185,90 +143,16 @@ bool init_pdata()
     if (!rd(base + dos.e_lfanew, nt) || nt.Signature != IMAGE_NT_SIGNATURE)
         return false;
     g_state.image_size = nt.OptionalHeader.SizeOfImage;
-    const auto& dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
-    if (dir.VirtualAddress == 0 || dir.Size == 0)
-        return false;
-    g_pdata = reinterpret_cast<const RUNTIME_FUNCTION*>(base + dir.VirtualAddress);
-    g_pdata_count = dir.Size / sizeof(RUNTIME_FUNCTION);
     return true;
 }
 
-const RUNTIME_FUNCTION* lookup_fn(DWORD rva)
-{
-    std::size_t lo = 0, hi = g_pdata_count;
-    while (lo < hi) {
-        const std::size_t mid = (lo + hi) / 2;
-        if (g_pdata[mid].BeginAddress <= rva)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    if (lo == 0)
-        return nullptr;
-    const RUNTIME_FUNCTION* fe = &g_pdata[lo - 1];
-    return (rva < fe->EndAddress) ? fe : nullptr;
-}
 
 bool in_image(std::uint64_t a)
 {
     return a >= g_state.image_base && a < g_state.image_base + g_state.image_size;
 }
 
-bool grp_unwind(CONTEXT& c);
 
-// Fills `out` with up to `max` return addresses (absolute), first = pc.
-std::uint64_t dt_stub_site(std::uint64_t pc);
-
-int unwind_stack(const CONTEXT* start, std::uint64_t* out, int max)
-{
-    CONTEXT c;
-    std::memcpy(&c, start, sizeof(CONTEXT));
-    int n = 0;
-    __try {
-        while (n < max) {
-            const std::uint64_t pc = c.Rip;
-            out[n++] = pc;
-            if (!in_image(pc) || g_pdata == nullptr) {
-                const std::uint64_t site = dt_stub_site(pc);
-                if (site != 0) { // a dt stub runs in the frame of the instruction it replaced
-                    c.Rip = site;
-                    continue;
-                }
-                if (grp_unwind(c)) { // the 4.7 group wrapper's frame
-                    if (c.Rip == 0)
-                        break;
-                    continue;
-                }
-                DWORD64 fbase = 0;
-                PRUNTIME_FUNCTION rfe = RtlLookupFunctionEntry(pc, &fbase, nullptr); // 5.0 anim wrappers
-                if (rfe == nullptr)
-                    break;
-                void* hd = nullptr;
-                DWORD64 est = 0;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, fbase, pc, rfe, &c, &hd, &est, nullptr);
-                if (c.Rip == 0)
-                    break;
-                continue;
-            }
-            const auto rva = static_cast<DWORD>(pc - g_state.image_base);
-            const RUNTIME_FUNCTION* fe = lookup_fn(rva);
-            if (fe == nullptr) {
-                c.Rip = *reinterpret_cast<const std::uint64_t*>(c.Rsp);
-                c.Rsp += 8;
-            } else {
-                void* handler_data = nullptr;
-                DWORD64 establisher = 0;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, g_state.image_base, pc,
-                                 const_cast<PRUNTIME_FUNCTION>(fe), &c, &handler_data,
-                                 &establisher, nullptr);
-            }
-            if (c.Rip == 0)
-                break;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-    return n;
-}
 
 // ------------------------------------------------------------- player lookup
 
@@ -346,32 +230,11 @@ std::uint64_t obj_base(int obj, const PlayerInfo& p)
 
 // ------------------------------------------------------------- watch capture
 
-struct WatchSlot {
-    std::atomic<std::uint64_t> key{0}; // (phase+1)<<40 | which<<36 | pc_rva ; 0 empty
-    std::atomic<std::uint64_t> count{0};
-    std::atomic<std::uint64_t> player_hits{0};
-    std::atomic<std::uint64_t> win_hits{0}; // thread inside one of his dt windows (5.0)
-    std::atomic<std::uint32_t> stored{0};
-    std::atomic<std::uint32_t> stored_player{0};
-    std::uint32_t tids[4]{};
-    std::int32_t ctx_obj = -1; // classify_ptr of first player-context hit
-    std::int8_t ctx_reg = -1;
-    std::uint64_t pc_abs = 0;
-    std::uint8_t nframes[4]{};
-    std::uint64_t frames[4][14]{};
-    std::uint8_t is_player_stack[4]{};
-};
-
-constexpr std::size_t kWatchSlots = 8192;
-WatchSlot g_watch[kWatchSlots];
-std::atomic<std::uint64_t> g_watch_total{0};
-std::atomic<std::uint64_t> g_watch_dropped{0};
 // Debug-register sets are published by generation and never modified after,
 // so the VEH always reads one consistent set.
 struct DrSet {
     DWORD64 dr[4];
     DWORD64 dr7;
-    int phase; // -1 = disarmed
 };
 constexpr int kMaxDrSets = 512; // 5.0: the comp3 fix re-arms on every slow-mo toggle
 DrSet g_dr_sets[kMaxDrSets]{};
@@ -381,105 +244,11 @@ int g_dr_next = 0;
 PVOID g_veh = nullptr;
 std::uint64_t g_self_size = 0x200000; // this module's image size (set at load)
 
-const char* kRegNames[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
-                             "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
 
-bool g_hit_by_caller = false; // probe 4: key watch hits by the first caller (generic setters write the watched value)
 bool in_jason_window();        // this thread is inside one of his dt windows (defined with the windows)
 std::atomic<std::uint64_t> g_c3_addr{0}; // his comp3 +0x54 (per-entity timestep) while its fix watch is armed (5.0)
 void c3_fix(std::uint64_t a);
 
-void record_hit(int phase, int which, const CONTEXT* cr)
-{
-    if (phase < 0)
-        return;
-    g_watch_total.fetch_add(1, std::memory_order_relaxed);
-    const std::uint64_t pc = cr->Rip;
-    std::uint64_t pre[14];
-    int npre = -1;
-    std::uint64_t kpc = pc;
-    if (g_hit_by_caller) {
-        npre = unwind_stack(cr, pre, 14);
-        if (npre > 1)
-            kpc = pre[1];
-    }
-    const std::uint64_t pc_key = in_image(kpc) ? (kpc - g_state.image_base) : (kpc & 0xFFFFFFFFFull);
-    const std::uint64_t key =
-        (static_cast<std::uint64_t>(phase + 1) << 40) | (static_cast<std::uint64_t>(which) << 36) | pc_key;
-
-    // player context: any GPR pointing into Jason's ped or one of his components
-    const std::uint64_t regs[16] = {cr->Rax, cr->Rcx, cr->Rdx, cr->Rbx, cr->Rsp, cr->Rbp,
-                                    cr->Rsi, cr->Rdi, cr->R8,  cr->R9,  cr->R10, cr->R11,
-                                    cr->R12, cr->R13, cr->R14, cr->R15};
-    int obj = -1, reg = -1;
-    for (int r = 0; r < 16 && obj < 0; ++r) {
-        if (r == 4)
-            continue;
-        obj = classify_ptr(regs[r], g_player);
-        if (obj >= 0)
-            reg = r;
-    }
-
-    const bool inwin = in_jason_window();
-    const bool ctx = obj >= 0 || inwin;
-
-    const std::size_t h = static_cast<std::size_t>((key * 0x9E3779B97F4A7C15ull) >> 51); // 13 bits
-    for (std::size_t probe = 0; probe < kWatchSlots; ++probe) {
-        WatchSlot& s = g_watch[(h + probe) & (kWatchSlots - 1)];
-        std::uint64_t cur = s.key.load(std::memory_order_acquire);
-        if (cur == 0) {
-            std::uint64_t expected = 0;
-            if (s.key.compare_exchange_strong(expected, key, std::memory_order_acq_rel))
-                cur = key;
-            else
-                cur = expected;
-        }
-        if (cur != key)
-            continue;
-        s.count.fetch_add(1, std::memory_order_relaxed);
-        s.pc_abs = pc;
-        const DWORD tid = GetCurrentThreadId();
-        for (auto& t : s.tids) {
-            if (t == tid)
-                break;
-            if (t == 0) {
-                t = tid;
-                break;
-            }
-        }
-        if (inwin)
-            s.win_hits.fetch_add(1, std::memory_order_relaxed);
-        if (obj >= 0) {
-            s.player_hits.fetch_add(1, std::memory_order_relaxed);
-            if (s.ctx_obj < 0) {
-                s.ctx_obj = obj;
-                s.ctx_reg = static_cast<std::int8_t>(reg);
-            }
-        }
-        // two generic stacks + two player-context (or in-window) stacks
-        int slot = -1;
-        if (ctx) {
-            const std::uint32_t k = s.stored_player.fetch_add(1, std::memory_order_relaxed);
-            if (k < 2)
-                slot = 2 + static_cast<int>(k);
-        } else {
-            const std::uint32_t k = s.stored.fetch_add(1, std::memory_order_relaxed);
-            if (k < 2)
-                slot = static_cast<int>(k);
-        }
-        if (slot >= 0) {
-            if (npre >= 0) {
-                std::memcpy(s.frames[slot], pre, sizeof(pre));
-                s.nframes[slot] = static_cast<std::uint8_t>(npre);
-            } else {
-                s.nframes[slot] = static_cast<std::uint8_t>(unwind_stack(cr, s.frames[slot], 14));
-            }
-            s.is_player_stack[slot] = ctx ? 1 : 0;
-        }
-        return;
-    }
-    g_watch_dropped.fetch_add(1, std::memory_order_relaxed);
-}
 
 LONG CALLBACK veh_handler(EXCEPTION_POINTERS* ep)
 {
@@ -507,8 +276,6 @@ LONG CALLBACK veh_handler(EXCEPTION_POINTERS* ep)
                 for (int i = 0; i < 4; ++i) {
                     if ((hits & (1ull << i)) == 0 || set.dr[i] == 0 || cur[i] != set.dr[i])
                         continue;
-                    if (set.phase >= 0)
-                        record_hit(set.phase, i, cr);
                     if (c3a != 0 && set.dr[i] == c3a)
                         c3hit = true;
                 }
@@ -538,7 +305,7 @@ DWORD64 dr7_bits(int i, int rw, int len)
            (static_cast<DWORD64>(len_bits) << (18 + i * 4));
 }
 
-bool apply_debug_regs(const DWORD64 dr[4], DWORD64 dr7, int phase)
+bool apply_debug_regs(const DWORD64 dr[4], DWORD64 dr7)
 {
     if (g_dr_next >= kMaxDrSets)
         return false;
@@ -546,7 +313,6 @@ bool apply_debug_regs(const DWORD64 dr[4], DWORD64 dr7, int phase)
     for (int i = 0; i < 4; ++i)
         s.dr[i] = dr[i];
     s.dr7 = dr7;
-    s.phase = phase;
     g_dr_gen.store(g_dr_next, std::memory_order_release);
     ++g_dr_next;
     // this thread
@@ -587,61 +353,13 @@ bool apply_debug_regs(const DWORD64 dr[4], DWORD64 dr7, int phase)
         } while (Thread32Next(snap, &te));
     }
     CloseHandle(snap);
-    logf("quicksilver probe: phase %d debug regs set on %d threads (dr7 %llx)", phase, done,
+    logf("quicksilver: debug regs set on %d threads (dr7 %llx)", done,
          static_cast<unsigned long long>(dr7));
     return true;
 }
 
 // ------------------------------------------------------------- FSM dt hook
 
-struct FsmSlot {
-    std::atomic<std::uint64_t> tree{0};
-    std::atomic<std::uint64_t> calls{0};
-    float dt_min = 1e9f;
-    float dt_max = -1e9f;
-    std::uint32_t ret_rva = 0;
-    std::uint32_t tid = 0;
-    std::int32_t tree_match = -1; // offset in tree where a player pointer/handle sits
-    std::int32_t tree_match_obj = -1;
-    std::int32_t task_match = -1; // same, in the current task object
-    std::int32_t task_match_obj = -1;
-    std::uint64_t task_vt = 0;
-    std::uint64_t tree_vt = 0;
-};
-
-constexpr std::size_t kFsmSlots = 4096;
-FsmSlot g_fsm[kFsmSlots];
-std::atomic<bool> g_fsm_capture{false};
-std::atomic<std::uint64_t> g_fsm_total{0};
-
-// Scans `n` bytes of `obj` for a pointer into Jason's ped/components or his handle.
-void scan_for_player(std::uint64_t obj, std::size_t n, std::int32_t& off, std::int32_t& what)
-{
-    off = -1;
-    what = -1;
-    std::uint64_t buf[0x60];
-    const std::size_t bytes = (n > sizeof(buf)) ? sizeof(buf) : n;
-    if (!safe_copy(buf, reinterpret_cast<const void*>(obj), bytes))
-        return;
-    for (std::size_t i = 0; i < bytes / 8; ++i) {
-        const int c = classify_ptr(buf[i], g_player);
-        if (c >= 0) {
-            off = static_cast<std::int32_t>(i * 8);
-            what = c;
-            return;
-        }
-    }
-    const auto* d = reinterpret_cast<const std::uint32_t*>(buf);
-    for (std::size_t i = 0; i < bytes / 4; ++i) {
-        if (g_player.handle != 0 && d[i] == g_player.handle) {
-            off = static_cast<std::int32_t>(i * 4);
-            what = 0x4000; // handle
-            return;
-        }
-    }
-}
-
-std::atomic<std::uint64_t> g_jason_ped{0}; // non-zero while Jason runs on real time
 float g_factor = 1.0f / kSlowScale; // his time over the world's: g_speed_mul / kSlowScale (5.5)
 constexpr float kSpeedStep = 0.5f;   // D-pad Right / Left in slow-mo (5.5)
 constexpr float kSpeedMin = 1.0f;
@@ -651,7 +369,6 @@ float g_anim_mul = 1.0f;             // his anim speed over real time: 1 + kAnim
 float g_anim_factor = 1.0f / kSlowScale; // his anim time over the world's (anim context dt slot)
 bool g_cfg_fsm = true;
 bool g_cfg_sites = false; // 74 global-dt read redirects: no effect on locomotion (4.0), off by default
-int g_cfg_probe = 0; // 0 off, 1 full graph probe, 2 move speed writers, 3 ramp hunter (4.7), 4 blackboard (4.9), 5 dt leaks (5.0), 6 time source search (5.2)
 bool g_cfg_animwin = true;  // dt window around his anim phase callbacks on the worker threads (5.0)
 bool g_cfg_ptrsites = true; // pointer / wide reads of the game timeset redirected inside his windows (5.0)
 bool g_cfg_ctx = true;      // outside his windows a dt stub reads his dt when its context register holds his object (5.1)
@@ -849,10 +566,11 @@ bool g_cfg_phys = true; // his collider integrates position with real dt (+ real
 bool g_cfg_contact = true; // contacts: his horizontal velocity is real-time units while the solver runs
 int g_cfg_rot = -1;     // his rotation step x this / factor; -1 = auto (factor with the motion fix, else 1)
 bool g_cfg_motion = true; // his per-ped motion/physics update (turning, acceleration, ground follow, gravity) on real dt
-bool g_cfg_ab = false;  // A/B windows during the first 10 s of slow-mo
 bool g_cfg_dtwin = true; // global dt / 1/dt reads inside his motion update read his real dt (4.5)
 int g_cfg_group = 2;     // his per-ped update group: 0 off, 1 global dt reads only, 2 + its dt parameter (4.7)
 bool g_cfg_entity = true; // dt windows around his per-entity updates (kEntityWins, 4.8)
+
+std::atomic<std::uint64_t> g_jason_ped{0}; // non-zero while Jason runs on real time
 
 void dtwin_fsm(bool jason);
 bool group_scaled_here();
@@ -866,45 +584,6 @@ extern "C" float qs_fsm_hook(std::uint64_t tree, float dt, std::uint64_t ret)
     if (jason && !group_scaled_here() && dt_is_game(dt)) // inside his group window the dt is already his real dt
         out = dt * g_factor;
     dtwin_fsm(jason);
-    if (!g_fsm_capture.load(std::memory_order_relaxed))
-        return out;
-    g_fsm_total.fetch_add(1, std::memory_order_relaxed);
-    const std::size_t h = static_cast<std::size_t>((tree * 0x9E3779B97F4A7C15ull) >> 52); // 12 bits
-    for (std::size_t probe = 0; probe < kFsmSlots; ++probe) {
-        FsmSlot& s = g_fsm[(h + probe) & (kFsmSlots - 1)];
-        std::uint64_t cur = s.tree.load(std::memory_order_acquire);
-        bool fresh = false;
-        if (cur == 0) {
-            std::uint64_t expected = 0;
-            if (s.tree.compare_exchange_strong(expected, tree, std::memory_order_acq_rel)) {
-                cur = tree;
-                fresh = true;
-            } else {
-                cur = expected;
-            }
-        }
-        if (cur != tree)
-            continue;
-        s.calls.fetch_add(1, std::memory_order_relaxed);
-        if (dt < s.dt_min)
-            s.dt_min = dt;
-        if (dt > s.dt_max)
-            s.dt_max = dt;
-        if (fresh) {
-            s.ret_rva = in_image(ret) ? static_cast<std::uint32_t>(ret - g_state.image_base) : 0xFFFFFFFFu;
-            s.tid = GetCurrentThreadId();
-            rd(tree, s.tree_vt);
-            scan_for_player(tree, 0x300, s.tree_match, s.tree_match_obj);
-            std::int32_t depth = -1;
-            std::uint64_t task = 0;
-            if (rd(tree + 0x10, depth) && depth >= 0 && depth < 20 && rd(tree + 0x20 + 8ull * depth, task) &&
-                task != 0) {
-                rd(task, s.task_vt);
-                scan_for_player(task, 0x300, s.task_match, s.task_match_obj);
-            }
-        }
-        return out;
-    }
     return out;
 }
 
@@ -2411,22 +2090,6 @@ void add_wrap_range(std::uintptr_t lo, std::uintptr_t hi)
     }
 }
 
-// Unwinds a window wrapper's frame (rip inside its body) for unwind_stack.
-bool grp_unwind(CONTEXT& c)
-{
-    bool in = false;
-    for (int i = 0; i < g_nwraps && !in; ++i)
-        in = c.Rip >= g_wrap_lo[i] && c.Rip < g_wrap_hi[i];
-    if (!in)
-        return false;
-    const auto* f = reinterpret_cast<const std::uint64_t*>(c.Rsp);
-    c.Rdi = f[0x60 / 8];
-    c.Rsi = f[0x68 / 8];
-    c.Rbx = f[0x70 / 8];
-    c.Rip = f[0x78 / 8];
-    c.Rsp += 0x80;
-    return true;
-}
 
 bool group_scaled_here()
 {
@@ -2939,30 +2602,10 @@ int g_dt_clock_installed = 0;
 int g_dt_ms_installed = 0;
 float g_ms_orig[16]{};        // the ms sites' original constants by slot (install_dtwin)
 std::uint8_t g_ms_pad[16]{};  // slot | 0x10 per-frame dt, by slot; 0 = slot unused
-std::uintptr_t g_dt_stub_at[kNumAllSites]{};   // stub start, ascending (dt_stub_site)
 std::uint32_t g_dt_stub_idx[kNumAllSites]{};
 std::size_t g_ndt_stubs = 0;
 std::uintptr_t g_dt_cave_lo = 0, g_dt_cave_hi = 0;
 std::uintptr_t g_dt_stubs_end = 0; // end of the last site stub (window code follows)
-
-// The site whose stub contains pc (0 = not in a dt stub).
-std::uint64_t dt_stub_site(std::uint64_t pc)
-{
-    if (g_dt_cave_lo == 0 || pc < g_dt_cave_lo || pc >= g_dt_cave_hi || g_ndt_stubs == 0 || pc < g_dt_stub_at[0])
-        return 0;
-    std::size_t lo = 0, hi = g_ndt_stubs;
-    while (hi - lo > 1) {
-        const std::size_t mid = (lo + hi) / 2;
-        if (g_dt_stub_at[mid] <= pc)
-            lo = mid;
-        else
-            hi = mid;
-    }
-    const std::uintptr_t send = lo + 1 < g_ndt_stubs ? g_dt_stub_at[lo + 1] : g_dt_stubs_end;
-    if (pc >= send)
-        return 0;
-    return g_state.image_base + dt_site(g_dt_stub_idx[lo]).rva;
-}
 
 struct SlotExitDef {
     std::uint32_t rva;
@@ -3295,7 +2938,6 @@ void install_dtwin()
             g_ms_orig[s.pad & 15] = v;
             g_shared->msk[s.pad & 15] = v;
         }
-        g_dt_stub_at[g_ndt_stubs] = sp;
         g_dt_stub_idx[g_ndt_stubs] = static_cast<std::uint32_t>(i);
         ++g_ndt_stubs;
         p = emit_dt_stub(p, s, site, cnt, cx, reinterpret_cast<std::uintptr_t>(g_tflags + i));
@@ -3525,8 +3167,6 @@ std::uint64_t find_anim_ctx(const PlayerInfo& p)
 std::atomic<std::uint32_t> g_c3_scaled{0};
 std::atomic<std::uint32_t> g_c3_skipped{0};
 float g_c3_last_raw = 0.0f;
-int g_c3_phase = -1;       // watch phase the fix records into (probe 5), -1 none
-bool g_leak_armed = false; // probe 5 owns the debug registers
 
 void c3_fix(std::uint64_t a)
 {
@@ -3552,8 +3192,6 @@ void c3_fix(std::uint64_t a)
 void c3_arm(std::uint64_t a)
 {
     g_c3_addr.store(a, std::memory_order_relaxed);
-    if (g_leak_armed)
-        return; // the probe re-applies its own set with this address when it ends
     if (a == 0 && g_dr_gen.load(std::memory_order_acquire) < 0)
         return;
     if (g_veh == nullptr)
@@ -3564,7 +3202,7 @@ void c3_arm(std::uint64_t a)
         dr[0] = a;
         dr7 = dr7_bits(0, 1, 4);
     }
-    if (!apply_debug_regs(dr, dr7, a != 0 ? g_c3_phase : -1))
+    if (!apply_debug_regs(dr, dr7))
         logf("quicksilver: comp3 timestep fix: no debug register set left");
     else
         logf("quicksilver: comp3 timestep fix %s (%llX)", a != 0 ? "armed" : "off", static_cast<unsigned long long>(a));
@@ -3675,8 +3313,6 @@ void update_jason_time(bool active)
         // A/B windows: 0 phys+anim, 1 phys only; afterwards both
         bool anim = g_cfg_anim && g_anim_patch.active && g_anim_x != 0 && g_anim_node != 0;
         bool phys = g_cfg_phys && g_phys_patch.active && !g_state.phys_blocked;
-        if (g_cfg_ab && g_state.ab_phase == 1)
-            anim = false;
         const std::uint64_t jphys = phys ? resolve_phys(p.ped) : 0;
         phys = phys && jphys != 0;
         g_shared->factor = g_anim_factor; // 5.9: anim factor (= g_factor at 1x)
@@ -3695,8 +3331,6 @@ void update_jason_time(bool active)
             g_shared->jped = 0;
             g_shared->phys_factor = 1.0f;
         }
-        g_state.comp32 = p.comp[0x32];
-        g_state.comp2c = p.comp[0x2C];
         g_state.anim_on = anim;
         g_state.phys_on = phys;
     }
@@ -3737,66 +3371,6 @@ vise::NativeHandle player_ped()
     return vise::game::Player::local(g_state.inv).ped_handle();
 }
 
-// ------------------------------------------------------------- probe
-
-const char* obj_name(int obj, char* buf, std::size_t n)
-{
-    if (obj < 0)
-        std::snprintf(buf, n, "-");
-    else if (obj == 0x8000)
-        std::snprintf(buf, n, "ped");
-    else if (obj == 0x4000)
-        std::snprintf(buf, n, "handle");
-    else if (obj == 0x2000)
-        std::snprintf(buf, n, "phys");
-    else if (obj == 0x1800)
-        std::snprintf(buf, n, "animnode");
-    else if (obj == 0x1801)
-        std::snprintf(buf, n, "animctx");
-    else if (obj >= 0x1000 && obj < 0x1100)
-        std::snprintf(buf, n, "animcomp%u", obj - 0x1000);
-    else
-        std::snprintf(buf, n, "comp%02X", obj);
-    return buf;
-}
-
-// ---- memory graph: Jason's ped, his components and what they point to (3 levels)
-
-constexpr int kMaxBlocks = 40000;
-constexpr std::size_t kMaxFloats = std::size_t{6} << 20; // 24 MB per snapshot
-constexpr int kScanSnapshots = 13;                        // 12 deltas
-constexpr int kMaxDepth = 3;
-
-struct Block {
-    std::uint64_t addr;
-    std::uint32_t size;  // bytes
-    std::uint32_t first; // first float index in the snapshot buffers
-    std::int32_t parent; // block index, -1 = root
-    std::uint32_t parent_off;
-    std::int32_t root; // classify id of the root object
-    std::uint8_t depth;
-    std::uint8_t dead;
-};
-
-struct SlotStat {
-    float sum;       // sum of deltas
-    std::uint8_t nz; // frames it changed
-    std::uint8_t pad[3];
-};
-double g_elapsed_total = 0.0; // game seconds covered by the deltas
-
-Block g_blocks[kMaxBlocks];
-int g_nblocks = 0;
-std::size_t g_nfloats = 0;
-float* g_snap_prev = nullptr;
-float* g_snap_cur = nullptr;
-SlotStat* g_stats = nullptr;
-int g_snaps = 0;
-constexpr std::size_t kSetSize = std::size_t{1} << 17;
-std::uint64_t g_block_set[kSetSize];
-std::uint64_t g_mod_lo = 0;
-std::uint64_t g_mod_hi = 0;
-std::uint64_t g_tmp[0x800];
 
 std::uint64_t g_phys_obj = 0; // Jason's physics-level object
 
@@ -3827,7 +3401,19 @@ bool sane_mass(float m)
     return m >= 0.5f && m <= 5000.0f; // peds and vehicles only
 }
 
-std::size_t readable_span(std::uint64_t a, std::size_t want); // below, writable spans only
+std::size_t readable_span(std::uint64_t a, std::size_t want)
+{
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<const void*>(a), &mbi, sizeof(mbi)) == 0)
+        return 0;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
+        return 0;
+    if ((mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) == 0)
+        return 0; // writable data only
+    const std::uint64_t end = reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
+    const std::uint64_t n = end - a;
+    return static_cast<std::size_t>(n < want ? n : want);
+}
 
 // Still ours: it holds the scaled value we wrote, or it is his collider and still
 // holds its untouched base. A rebuilt / re-linked collider can keep the value
@@ -4833,2280 +4419,6 @@ void melee_tick(const vise::NativeHandle& ped, float step)
     }
 }
 
-bool set_insert(std::uint64_t a)
-{
-    const std::size_t h = static_cast<std::size_t>((a * 0x9E3779B97F4A7C15ull) >> 49);
-    for (std::size_t i = 0; i < kSetSize; ++i) {
-        std::uint64_t& s = g_block_set[(h + i) & (kSetSize - 1)];
-        if (s == a)
-            return false;
-        if (s == 0) {
-            s = a;
-            return true;
-        }
-    }
-    return false;
-}
-
-std::size_t readable_span(std::uint64_t a, std::size_t want)
-{
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<const void*>(a), &mbi, sizeof(mbi)) == 0)
-        return 0;
-    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
-        return 0;
-    if ((mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) == 0)
-        return 0; // writable data only
-    const std::uint64_t end = reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
-    const std::uint64_t n = end - a;
-    return static_cast<std::size_t>(n < want ? n : want);
-}
-
-int add_block(std::uint64_t addr, std::size_t want, int parent, std::uint32_t parent_off, int root, int depth)
-{
-    if (g_nblocks >= kMaxBlocks)
-        return -1;
-    addr &= ~3ull;
-    const std::size_t n = readable_span(addr, want) & ~static_cast<std::size_t>(3);
-    if (n < 16 || g_nfloats + n / 4 > kMaxFloats)
-        return -1;
-    Block& b = g_blocks[g_nblocks];
-    b.addr = addr;
-    b.size = static_cast<std::uint32_t>(n);
-    b.first = static_cast<std::uint32_t>(g_nfloats);
-    b.parent = parent;
-    b.parent_off = parent_off;
-    b.root = root;
-    b.depth = static_cast<std::uint8_t>(depth);
-    b.dead = 0;
-    g_nfloats += n / 4;
-    return g_nblocks++;
-}
-
-bool is_data_ptr(std::uint64_t q)
-{
-    if ((q & 7) != 0 || q < 0x100000 || q >= 0x7FF000000000ull)
-        return false;
-    if (in_image(q) || (q >= g_mod_lo && q < g_mod_hi))
-        return false;
-    return true;
-}
-
-void build_graph()
-{
-    g_nblocks = 0;
-    g_nfloats = 0;
-    std::memset(g_block_set, 0, sizeof(g_block_set));
-    set_insert(g_player.ped);
-    add_block(g_player.ped, kPedSize, -1, 0, 0x8000, 0);
-    if (g_phys_obj != 0 && set_insert(g_phys_obj))
-        add_block(g_phys_obj, 0x400, -1, 0, 0x2000, 0);
-    for (int id = 0; id < kMaxComps; ++id) {
-        if (!g_player.comp[id])
-            continue;
-        set_insert(g_player.comp[id]);
-        std::uint64_t sz = g_player.comp_size[id] ? g_player.comp_size[id] : 0x400;
-        if (sz > sizeof(g_tmp))
-            sz = sizeof(g_tmp);
-        add_block(g_player.comp[id], static_cast<std::size_t>(sz), -1, 0, id, 0);
-    }
-    // his entity update node and its components (anim contexts, MoVE players)
-    if (g_cfg_probe == 3 && g_anim_node != 0 && set_insert(g_anim_node)) {
-        add_block(g_anim_node, 0x460, -1, 0, 0x1800, 0);
-        std::uint32_t nc = 0;
-        if (rd(g_anim_node + 0x190, nc) && nc <= 32) {
-            for (std::uint32_t i = 0; i < nc; ++i) {
-                std::uint64_t c = 0;
-                if (rd(g_anim_node + 0xA0 + 8ull * i, c) && is_data_ptr(c) && set_insert(c))
-                    add_block(c, 0x400, -1, 0, static_cast<int>(0x1000 + i), 0);
-            }
-        }
-    }
-    static const std::size_t kDepthSize[kMaxDepth + 1] = {0, 0x400, 0x400, 0x200};
-    for (int i = 0; i < g_nblocks; ++i) {
-        const Block b = g_blocks[i];
-        if (b.depth >= kMaxDepth)
-            continue;
-        const std::size_t n = (b.size > sizeof(g_tmp)) ? sizeof(g_tmp) : b.size;
-        if (!safe_copy(g_tmp, reinterpret_cast<const void*>(b.addr), n))
-            continue;
-        for (std::size_t k = 0; k < n / 8; ++k) {
-            const std::uint64_t q = g_tmp[k];
-            if (!is_data_ptr(q) || classify_ptr(q, g_player) >= 0 || !set_insert(q))
-                continue;
-            add_block(q, kDepthSize[b.depth + 1], i, static_cast<std::uint32_t>(k * 8), b.root, b.depth + 1);
-            if (g_nblocks >= kMaxBlocks || g_nfloats + 0x100 >= kMaxFloats)
-                return;
-        }
-    }
-}
-
-void snapshot(float* dst)
-{
-    for (int i = 0; i < g_nblocks; ++i) {
-        Block& b = g_blocks[i];
-        if (!b.dead && !safe_copy(dst + b.first, reinterpret_cast<const void*>(b.addr), b.size))
-            b.dead = 1;
-    }
-}
-
-void accumulate(double game_elapsed)
-{
-    g_elapsed_total += game_elapsed;
-    for (int i = 0; i < g_nblocks; ++i) {
-        const Block& b = g_blocks[i];
-        if (b.dead)
-            continue;
-        const float* p = g_snap_prev + b.first;
-        const float* c = g_snap_cur + b.first;
-        SlotStat* st = g_stats + b.first;
-        for (std::uint32_t j = 0; j < b.size / 4; ++j) {
-            const float a = p[j];
-            const float v = c[j];
-            if (!(std::fabs(a) < 1e7f) || !(std::fabs(v) < 1e7f))
-                continue;
-            const float d = v - a;
-            if (d == 0.0f)
-                continue;
-            st[j].sum += d;
-            if (st[j].nz < 255)
-                ++st[j].nz;
-        }
-    }
-}
-
-// ---- candidates
-
-enum CandClass { kClsDt = 0, kClsNegDt = 1, kClsReal = 2, kClsRate = 3, kClsVel = 4, kClsPos = 5 };
-const char* kClassNames[6] = {"+dt", "-dt", "real", "rate", "vel", "pos"};
-
-struct Cand {
-    std::uint64_t addr;
-    int block;
-    int cls;
-    float val;
-    float rmin;
-    float rmax;
-    int n;
-    int nz;
-};
-
-constexpr int kMaxCands = 600;
-Cand g_cands[kMaxCands];
-int g_ncands = 0;
-int g_class_count[6]{};
-float g_vel_seen[3]{};
-float g_pos_seen[3]{};
-
-bool cand_known(std::uint64_t a)
-{
-    for (int i = 0; i < g_ncands; ++i)
-        if (g_cands[i].addr == a)
-            return true;
-    return false;
-}
-
-void add_cand(int bi, std::uint32_t j, int cls, float r, int nz)
-{
-    ++g_class_count[cls];
-    const Block& b = g_blocks[bi];
-    const std::uint64_t a = b.addr + 4ull * (j - b.first);
-    if (g_ncands >= kMaxCands || cand_known(a))
-        return;
-    int in_class = 0;
-    for (int i = 0; i < g_ncands; ++i)
-        in_class += (g_cands[i].cls == cls) ? 1 : 0;
-    if (in_class >= 120)
-        return;
-    Cand& c = g_cands[g_ncands++];
-    c.addr = a;
-    c.block = bi;
-    c.cls = cls;
-    c.val = g_snap_cur[j];
-    c.rmin = r;
-    c.rmax = r;
-    c.n = nz;
-    c.nz = nz;
-}
-
-void collect_candidates()
-{
-    g_ncands = 0;
-    std::memset(g_class_count, 0, sizeof(g_class_count));
-    const int deltas = g_snaps - 1;
-    const int need = (deltas * 2 + 2) / 3; // changed in two thirds of the frames
-    const double tot = (g_elapsed_total > 0.0) ? g_elapsed_total : 1.0;
-    for (int depth = 0; depth <= kMaxDepth; ++depth) {
-        for (int bi = 0; bi < g_nblocks; ++bi) {
-            const Block& b = g_blocks[bi];
-            if (b.depth != depth || b.dead)
-                continue;
-            for (std::uint32_t j = b.first; j < b.first + b.size / 4; ++j) {
-                const SlotStat& s = g_stats[j];
-                if (s.nz < need)
-                    continue;
-                const float r = static_cast<float>(s.sum / tot);
-                if (std::fabs(r - 1.0f) <= 0.3f)
-                    add_cand(bi, j, kClsDt, r, s.nz);
-                else if (std::fabs(r + 1.0f) <= 0.3f)
-                    add_cand(bi, j, kClsNegDt, r, s.nz);
-                else if (std::fabs(r - g_factor) <= 0.3f * g_factor)
-                    add_cand(bi, j, kClsReal, r, s.nz);
-                else if (std::fabs(r) >= 0.05f && std::fabs(r) <= 200.0f)
-                    add_cand(bi, j, kClsRate, r, s.nz);
-            }
-        }
-    }
-    // live copies of his velocity and position, by value
-    const auto ped = player_ped();
-    if (!ped.valid())
-        return;
-    const vise::Vec3 v = g_state.inv.call<vise::Vec3>(vise::natives::ENTITY::GET_ENTITY_VELOCITY, ped);
-    const vise::Vec3 p = vise::game::Entity(g_state.inv, ped).coords(true);
-    g_vel_seen[0] = v.x;
-    g_vel_seen[1] = v.y;
-    g_vel_seen[2] = v.z;
-    g_pos_seen[0] = p.x;
-    g_pos_seen[1] = p.y;
-    g_pos_seen[2] = p.z;
-    snapshot(g_snap_cur);
-    const bool vel_ok = std::fabs(v.x) + std::fabs(v.y) > 0.3f;
-    int nv = 0, np = 0;
-    for (int bi = 0; bi < g_nblocks; ++bi) {
-        const Block& b = g_blocks[bi];
-        if (b.dead)
-            continue;
-        const float* f = g_snap_cur + b.first;
-        const std::uint32_t n = b.size / 4;
-        for (std::uint32_t j = 0; j + 2 < n; ++j) {
-            if (vel_ok && nv < 8 && std::fabs(f[j] - v.x) < 0.05f && std::fabs(f[j + 1] - v.y) < 0.05f &&
-                std::fabs(f[j + 2] - v.z) < 0.08f) {
-                add_cand(bi, b.first + j, kClsVel, 0.0f, 0);
-                ++nv;
-            }
-            if (np < 8 && std::fabs(f[j] - p.x) < 0.06f && std::fabs(f[j + 1] - p.y) < 0.06f &&
-                std::fabs(f[j + 2] - p.z) < 0.1f) {
-                add_cand(bi, b.first + j, kClsPos, 0.0f, 0);
-                ++np;
-            }
-        }
-    }
-}
-
-void block_path(int bi, char* out, std::size_t n)
-{
-    int chain[8];
-    int k = 0;
-    for (int x = bi; x >= 0 && k < 8; x = g_blocks[x].parent)
-        chain[k++] = x;
-    char nb[16];
-    int len = std::snprintf(out, n, "%s", obj_name(g_blocks[chain[k - 1]].root, nb, sizeof(nb)));
-    for (int t = k - 2; t >= 0 && len > 0 && static_cast<std::size_t>(len) < n; --t)
-        len += std::snprintf(out + len, n - len, ">+%X", g_blocks[chain[t]].parent_off);
-}
-
-void cand_path(const Cand& c, char* out, std::size_t n)
-{
-    char bp[96];
-    block_path(c.block, bp, sizeof(bp));
-    std::snprintf(out, n, "%s:+%llX", bp, static_cast<unsigned long long>(c.addr - g_blocks[c.block].addr));
-}
-
-// ---- watch phases
-
-struct WatchDef {
-    std::uint64_t addr;
-    int rw; // 1 write, 3 read/write
-    int len;
-    char label[112];
-};
-
-struct PhaseDef {
-    WatchDef w[4];
-    int n;
-    int ticks;
-};
-
-constexpr int kMaxPhases = 16;
-PhaseDef g_phases[kMaxPhases];
-int g_nphases = 0;
-
-void add_watch(PhaseDef& ph, std::uint64_t addr, int rw, int len, const char* fmt, ...)
-{
-    if (ph.n >= 4 || addr == 0)
-        return;
-    WatchDef& w = ph.w[ph.n++];
-    w.addr = addr;
-    w.rw = rw;
-    w.len = len;
-    va_list args;
-    va_start(args, fmt);
-    std::vsnprintf(w.label, sizeof(w.label), fmt, args);
-    va_end(args);
-}
-
-// Picks up to `want` candidates of `cls`, at most `per_block` from one block.
-void pick(int cls, int want, int per_block, std::uint64_t* out, int& nout)
-{
-    int taken = 0;
-    for (int i = 0; i < g_ncands && taken < want; ++i) {
-        const Cand& c = g_cands[i];
-        if (c.cls != cls)
-            continue;
-        int same = 0;
-        for (int k = 0; k < nout; ++k) {
-            for (int m = 0; m < g_ncands; ++m)
-                if (g_cands[m].addr == out[k] && g_cands[m].block == c.block)
-                    ++same;
-        }
-        if (same >= per_block)
-            continue;
-        out[nout++] = c.addr;
-        ++taken;
-    }
-}
-
-const Cand* cand_by_addr(std::uint64_t a)
-{
-    for (int i = 0; i < g_ncands; ++i)
-        if (g_cands[i].addr == a)
-            return &g_cands[i];
-    return nullptr;
-}
-
-void build_phases()
-{
-    std::memset(g_phases, 0, sizeof(g_phases));
-    g_nphases = 0;
-    const std::uintptr_t b = g_state.image_base;
-    const std::uintptr_t c2c = g_player.comp[0x2C];
-
-    std::uint64_t col = 0;
-    if (g_phys_obj != 0)
-        rd(g_phys_obj + 0x20, col);
-    // phases 0-1: who reads each anim context's dt on his node (which phases each runs)
-    std::uint64_t ctxs[16];
-    int nctx = 0;
-    std::uint32_t ncomp = 0;
-    if (g_anim_node != 0 && rd(g_anim_node + 0x190, ncomp) && ncomp <= 32) {
-        for (std::uint32_t i = 0; i < ncomp && nctx < 8; ++i) {
-            std::uint64_t c = 0, back = 0;
-            if (rd(g_anim_node + 0xA0 + 8ull * i, c) && c != 0 && rd(c + 8, back) && back == g_anim_node)
-                ctxs[nctx++] = c;
-        }
-    }
-    for (int base = 0; base < nctx && g_nphases < 2; base += 4) {
-        PhaseDef& ph = g_phases[g_nphases++];
-        ph.ticks = 6;
-        for (int k = base; k < nctx && k < base + 4; ++k)
-            add_watch(ph, ctxs[k] + 0x1C0, 3, 4, "node ctx %llX +1C0 dt (readers)%s",
-                      static_cast<unsigned long long>(ctxs[k]), ctxs[k] == g_anim_x ? " = X" : "");
-    }
-    PhaseDef& pc = g_phases[g_nphases++];
-    pc.ticks = 6;
-    if (col != 0)
-        add_watch(pc, col + 0xE0, 1, 8, "collider+E0 angular velocity (writers)");
-    if (g_player.comp[0x32] != 0) {
-        add_watch(pc, g_player.comp[0x32] + 0x630, 1, 8, "comp32+630 desired angvel? (writers)");
-        add_watch(pc, g_player.comp[0x32] + 0x620, 1, 8, "comp32+620 desired velocity? (writers)");
-    }
-    if (g_anim_node != 0)
-        add_watch(pc, g_anim_node + 0x43C, 1, 4, "node+43C dt (writers)");
-    (void)c2c;
-    (void)b;
-
-    std::uint64_t sel[64];
-    int ns = 0;
-    pick(kClsVel, 2, 1, sel, ns);
-    pick(kClsPos, 2, 1, sel, ns);
-    pick(kClsDt, 16, 2, sel, ns);
-    pick(kClsNegDt, 4, 1, sel, ns);
-    pick(kClsRate, 8, 1, sel, ns);
-    pick(kClsReal, 4, 1, sel, ns);
-    for (int i = 0; i < ns && g_nphases < kMaxPhases;) {
-        PhaseDef& ph = g_phases[g_nphases++];
-        ph.ticks = 4;
-        for (int k = 0; k < 4 && i < ns; ++k, ++i) {
-            const Cand* c = cand_by_addr(sel[i]);
-            char path[128];
-            cand_path(*c, path, sizeof(path));
-            const bool vel = c->cls == kClsVel;
-            add_watch(ph, sel[i], vel ? 3 : 1, 4, "%s %s", kClassNames[c->cls], path);
-        }
-    }
-}
-
-bool arm_phase(int phase)
-{
-    const PhaseDef& ph = g_phases[phase];
-    DWORD64 dr[4]{};
-    DWORD64 dr7 = 0;
-    for (int i = 0; i < ph.n; ++i) {
-        const int len = ph.w[i].len;
-        dr[i] = ph.w[i].addr & ~static_cast<std::uint64_t>(len - 1);
-        dr7 |= dr7_bits(i, ph.w[i].rw, len);
-    }
-    return apply_debug_regs(dr, dr7, phase);
-}
-
-void disarm()
-{
-    const DWORD64 dr[4]{};
-    apply_debug_regs(dr, 0, -1);
-}
-
-// ---- probe 3: ramp hunter state (4.8: thresholds in real seconds, watches in the same run)
-constexpr int kRampTicks = 600;          // ticks recorded per capture
-constexpr int kRampTop = 64;             // candidates kept from the correlation pass
-constexpr int kRampWatch = 32;           // of those (not known-derived), write-watched
-constexpr double kRampSettleS = 1.5;     // standing seconds before changes count as idle
-constexpr double kRampStand0S = 2.5;     // standing seconds needed before the correlation start
-constexpr double kRampStand1S = 1.0;     // ... before the curve start
-constexpr double kRampMinS = 1.0;        // a capture shorter than this is discarded
-constexpr double kRampPass0S = 4.0;      // correlation capture length
-constexpr double kRampPhaseS = 0.35;     // per watch phase (while he moves)
-
-struct RampCand {
-    std::uint64_t addr;
-    int block;
-    float r;  // correlation with his speed over the first seconds of a start
-    float x0; // value before the start
-    float x1; // value at the end of the correlation capture
-    bool known; // a known derived value (velocity copies, speed, physics): not watched
-    float series[kRampTicks]; // curve capture, every tick
-};
-RampCand g_rc[kRampTop];
-int g_nrc = 0;
-float* g_rsx = nullptr;          // per float: sum of (x - x0)
-float* g_rsxx = nullptr;         // sum of (x - x0)^2
-float* g_rsxy = nullptr;         // sum of (x - x0) * speed
-std::uint8_t* g_ridle = nullptr; // changed while he stood (after settling)
-double g_rsy = 0.0, g_rsyy = 0.0;
-int g_rn = 0;
-double g_rstill_t = 0.0;  // seconds standing
-double g_rmove_t = 0.0;   // seconds into this run
-int g_rpass = 0;          // 0 correlation pending, 1 curve pending, 2 curve done
-int g_rrec = -1;          // capture this run records: 0 correlation, 1 curve, -1 none
-int g_rstarts = 0;
-int g_raborts = 0;
-float g_rspeed[2][kRampTicks];
-int g_rlen[2]{};
-int g_rphase = -1;        // armed watch phase, -1 none
-int g_rphase_next = 0;
-double g_rphase_t = 0.0;
-bool g_rwatch_done = false;
-
-void ramp_free_arrays()
-{
-    for (float** a : {&g_rsx, &g_rsxx, &g_rsxy}) {
-        if (*a)
-            VirtualFree(*a, 0, MEM_RELEASE);
-        *a = nullptr;
-    }
-    if (g_ridle)
-        VirtualFree(g_ridle, 0, MEM_RELEASE);
-    g_ridle = nullptr;
-}
-
-// ---- report
-
-void write_frames(FILE* f, const std::uint64_t* fr, int n)
-{
-    for (int i = 0; i < n; ++i) {
-        if (in_image(fr[i]))
-            std::fprintf(f, " %08llX", static_cast<unsigned long long>(fr[i] - g_state.image_base));
-        else
-            std::fprintf(f, " !%llX", static_cast<unsigned long long>(fr[i]));
-    }
-}
-
-void bb_write_report(FILE* f);
-
-void write_report()
-{
-    char path[MAX_PATH]{};
-    GetModuleFileNameA(reinterpret_cast<HMODULE>(&__ImageBase), path, MAX_PATH);
-    // ...\bin\plugins\quicksilver.asi -> ...\bin\quicksilver_probe.txt
-    char* slash = std::strrchr(path, '\\');
-    if (slash)
-        *slash = 0;
-    slash = std::strrchr(path, '\\');
-    if (slash)
-        *slash = 0;
-    strncat_s(path, MAX_PATH, "\\quicksilver_probe.txt", _TRUNCATE);
-    FILE* f = nullptr;
-    if (fopen_s(&f, path, "w") != 0 || f == nullptr) {
-        logf("quicksilver probe: cannot write %s", path);
-        return;
-    }
-    const std::uintptr_t b = g_state.image_base;
-    std::fprintf(f, "Quicksilver probe 5.3 (fix active: fsm %d sites %d anim %d phys %d, %d/%zu sites installed)\n",
-                 g_cfg_fsm ? 1 : 0, g_cfg_sites ? 1 : 0, g_state.anim_on ? 1 : 0, g_state.phys_on ? 1 : 0,
-                 g_sites_installed, kNumSites);
-    std::fprintf(f, "physics patch %d, his collider integrations %llu, gravity steps scaled %llu\n",
-                 g_phys_patch.active ? 1 : 0, static_cast<unsigned long long>(g_phys_hits.load()),
-                 static_cast<unsigned long long>(g_phys_grav.load()));
-    std::fprintf(f, "anim context X %llX node %llX (%d) patch %d\n", static_cast<unsigned long long>(g_anim_x),
-                 static_cast<unsigned long long>(g_anim_node), g_anim_how, g_anim_patch.active ? 1 : 0);
-    for (std::size_t i = 0; i < kNumSites; ++i)
-        if (g_site_status[i] != 1)
-            std::fprintf(f, "site %08X not installed (status %d)\n", kSites[i].rva, g_site_status[i]);
-    std::fprintf(f, "phys object %llX\n", static_cast<unsigned long long>(g_phys_obj));
-    std::fprintf(f, "image %llX size %llX tick-thread %lu\n",
-                 static_cast<unsigned long long>(b), static_cast<unsigned long long>(g_state.image_size),
-                 g_state.tick_tid);
-    std::uint64_t vt = 0;
-    rd(g_player.ped, vt);
-    std::fprintf(f, "ped %llX vtable %llX (rva %llX) handle %08X stride %u\n",
-                 static_cast<unsigned long long>(g_player.ped), static_cast<unsigned long long>(vt),
-                 static_cast<unsigned long long>(in_image(vt) ? vt - b : 0), g_player.handle,
-                 g_player.stride);
-    for (int id = 0; id < kMaxComps; ++id) {
-        if (!g_player.comp[id])
-            continue;
-        std::uint64_t cvt = 0;
-        rd(g_player.comp[id], cvt);
-        std::fprintf(f, "comp%02X %llX size %llX first-qword %llX%s\n", id,
-                     static_cast<unsigned long long>(g_player.comp[id]),
-                     static_cast<unsigned long long>(g_player.comp_size[id]),
-                     static_cast<unsigned long long>(in_image(cvt) ? cvt - b : cvt),
-                     in_image(cvt) ? " (image rva)" : "");
-    }
-    float dt = 0, invdt = 0, ts1 = 0, ts3 = 0, ts5 = 0;
-    rd(b + kGameDtRva, dt);
-    rd(b + kGameInvDtRva, invdt);
-    rd(b + kTimeset1DtRva, ts1);
-    rd(b + kTimeset3DtRva, ts3);
-    rd(b + kTimeset5DtRva, ts5);
-    std::fprintf(f, "dt game %.6f inv %.3f ts1 %.6f ts3 %.6f ts5 %.6f\n", dt, invdt, ts1, ts3, ts5);
-    std::fprintf(f, "velocity %.3f %.3f %.3f position %.3f %.3f %.3f\n", g_vel_seen[0], g_vel_seen[1],
-                 g_vel_seen[2], g_pos_seen[0], g_pos_seen[1], g_pos_seen[2]);
-
-    if (g_cfg_probe == 5) {
-        float c3v = 0.0f;
-        const std::uint64_t c3a = g_c3_addr.load();
-        if (c3a)
-            rd(c3a, c3v);
-        std::fprintf(f, "\n== 5.0: comp3 %llX timestep fix at %llX: scaled %u, other writes %u, last raw %.6f, now %.6f "
-                        "(real dt %.6f)\n",
-                     static_cast<unsigned long long>(g_player.comp[3]), static_cast<unsigned long long>(c3a),
-                     g_c3_scaled.load(), g_c3_skipped.load(), static_cast<double>(g_c3_last_raw),
-                     static_cast<double>(c3v), g_shared ? static_cast<double>(g_shared->real_dt) : 0.0);
-        std::fprintf(f, "anim phase window: %d/10 wrapped, tls %lu, opened %u; dt stubs %d (%d pointer / wide, %zu leaf), "
-                        "%d with his-context check\n",
-                     g_animwin_installed, g_tls_idx, g_shared ? g_shared->win5_open : 0u, g_dt_installed,
-                     g_dt_ptr_installed, kNumDtLeafSites + kNumDtLeafPtrSites, g_dt_ctx_sites);
-        for (int win = 0; win < 6 && g_dt_count != nullptr; ++win) {
-            std::fprintf(f, "-- %s window reads (%llu):", dtwin_name(win),
-                         static_cast<unsigned long long>(dtwin_reads(win)));
-            for (std::size_t i = 0; i < kNumAllSites; ++i)
-                if (const std::uint32_t c = g_dt_count[dtwin_base(win) + i])
-                    std::fprintf(f, " %07X:%s:%u", dt_site(i).rva, dt_which_name(dt_site(i)), c);
-            std::fprintf(f, "\n");
-        }
-        // phase 1 leaks, in-window first
-        static int order[kWatchSlots];
-        int no = 0;
-        for (int i = 0; i < static_cast<int>(kWatchSlots); ++i) {
-            const std::uint64_t k = g_watch[i].key.load();
-            if (k != 0 && static_cast<int>(k >> 40) == 2 &&
-                (g_watch[i].win_hits.load() != 0 || g_watch[i].player_hits.load() != 0))
-                order[no++] = i;
-        }
-        std::sort(order, order + no, [](int x, int y) {
-            const auto wx = g_watch[x].win_hits.load(), wy = g_watch[y].win_hits.load();
-            if (wx != wy)
-                return wx > wy;
-            return g_watch[x].player_hits.load() > g_watch[y].player_hits.load();
-        });
-        std::fprintf(f, "-- leak hits with his window (w) or his context (p): %d\n", no);
-        for (int k = 0; k < no; ++k) {
-            const WatchSlot& s = g_watch[order[k]];
-            const std::uint64_t key = s.key.load();
-            const std::uint64_t site = dt_stub_site(s.pc_abs);
-            char nb[16];
-            std::fprintf(f, "watch %d pc %08llX%s%07llX n=%llu w=%llu p=%llu ctx=%s:%s tids=%u,%u,%u,%u\n",
-                         static_cast<int>((key >> 36) & 0xF), static_cast<unsigned long long>(key & 0xFFFFFFFFFull),
-                         site ? " stub-of " : " ", static_cast<unsigned long long>(site ? site - b : 0),
-                         static_cast<unsigned long long>(s.count.load()),
-                         static_cast<unsigned long long>(s.win_hits.load()),
-                         static_cast<unsigned long long>(s.player_hits.load()),
-                         s.ctx_reg >= 0 ? kRegNames[s.ctx_reg] : "-", obj_name(s.ctx_obj, nb, sizeof(nb)), s.tids[0],
-                         s.tids[1], s.tids[2], s.tids[3]);
-            for (int st = 2; st < 4; ++st) {
-                if (s.nframes[st] == 0)
-                    continue;
-                std::fprintf(f, "    ");
-                write_frames(f, s.frames[st], s.nframes[st]);
-                std::fprintf(f, "\n");
-            }
-        }
-    }
-
-    if (g_cfg_probe == 3) {
-        static const int kS[] = {0, 1, 2, 3, 4, 6, 8, 11, 15, 20, 27, 36, 48, 64, 85, 113, 150, 200, 266, 354, 470, 599};
-        std::fprintf(f, "\n== ramp hunter: %d starts (%d discarded), correlation %d ticks (%d samples), curve %d ticks, "
-                        "%d candidates, watch phases %d/%d\n",
-                     g_rstarts, g_raborts, g_rlen[0], g_rn, g_rlen[1], g_nrc, g_rphase_next, g_nphases);
-        if (g_shared)
-            std::fprintf(f, "dt windows: motion %u, task trees %u, his group %u (%u nested, patch %d, dt x%.1f), entity "
-                            "%u (%u nested); reads redirected motion %llu task trees %llu group %llu entity %llu\n",
-                         g_shared->win_open, g_shared->win2_open, g_shared->win3_open, g_shared->win3_nested,
-                         g_group_patch.active ? 1 : 0, static_cast<double>(g_shared->grp_mul), g_shared->win4_open,
-                         g_shared->win4_nested, static_cast<unsigned long long>(dtwin_reads(0)),
-                         static_cast<unsigned long long>(dtwin_reads(1)),
-                         static_cast<unsigned long long>(dtwin_reads(2)),
-                         static_cast<unsigned long long>(dtwin_reads(3)));
-        std::fprintf(f, "format: #rank r(speed) value-before -> value-after-4s path addr (* = known derived, not "
-                        "watched) / curve capture values at ticks\n");
-        std::fprintf(f, "tick    ");
-        for (const int s : kS)
-            std::fprintf(f, " %8d", s);
-        for (int ps = 0; ps < 2; ++ps) {
-            std::fprintf(f, "\nspeed p%d", ps + 1);
-            for (const int s : kS) {
-                if (s < g_rlen[ps])
-                    std::fprintf(f, " %8.3f", static_cast<double>(g_rspeed[ps][s]));
-                else
-                    std::fprintf(f, "        -");
-            }
-        }
-        std::fprintf(f, "\n");
-        for (int i = 0; i < g_nrc; ++i) {
-            const RampCand& c = g_rc[i];
-            char bp[96];
-            block_path(c.block, bp, sizeof(bp));
-            std::fprintf(f, "#%02d%s r=%+.3f %.4f -> %.4f %s:+%llX %llX\n        ", i, c.known ? "*" : " ",
-                         static_cast<double>(c.r), static_cast<double>(c.x0), static_cast<double>(c.x1), bp,
-                         static_cast<unsigned long long>(c.addr - g_blocks[c.block].addr),
-                         static_cast<unsigned long long>(c.addr));
-            for (const int s : kS) {
-                if (s < g_rlen[1])
-                    std::fprintf(f, " %8.4f", static_cast<double>(c.series[s]));
-                else
-                    std::fprintf(f, "        -");
-            }
-            std::fprintf(f, "\n");
-        }
-    }
-
-    bb_write_report(f);
-
-    int dead = 0;
-    for (int i = 0; i < g_nblocks; ++i)
-        dead += g_blocks[i].dead;
-    std::fprintf(f, "\n== graph: %d blocks (%d dead), %zu floats, %d snapshots\n", g_nblocks, dead, g_nfloats,
-                 g_snaps);
-    std::fprintf(f, "class totals: +dt %d  -dt %d  real %d  rate %d  vel %d  pos %d\n", g_class_count[0],
-                 g_class_count[1], g_class_count[2], g_class_count[3], g_class_count[4], g_class_count[5]);
-    std::fprintf(f, "format: class addr path value r n/nz (r = total delta / game time elapsed; real time = %.0f)\n",
-                 static_cast<double>(g_factor));
-    for (int cls = 0; cls < 6; ++cls) {
-        for (int i = 0; i < g_ncands; ++i) {
-            const Cand& c = g_cands[i];
-            if (c.cls != cls)
-                continue;
-            char cp[128];
-            cand_path(c, cp, sizeof(cp));
-            std::fprintf(f, "%s %llX %s %g r=%.3f nz=%d\n", kClassNames[cls],
-                         static_cast<unsigned long long>(c.addr), cp, c.val, c.rmin, c.nz);
-        }
-    }
-
-    std::fprintf(f, "\n== ped object qwords\n");
-    for (int off = 0; off < 0x400; off += 8) {
-        std::uint64_t q = 0;
-        if (!rd(g_player.ped + off, q))
-            break;
-        float fl[2];
-        std::memcpy(fl, &q, 8);
-        char nb[16];
-        const int c = classify_ptr(q, g_player);
-        std::fprintf(f, "+%03X %016llX %s%s %g %g\n", off, static_cast<unsigned long long>(q),
-                     in_image(q) ? "IMG " : "", c >= 0 ? obj_name(c, nb, sizeof(nb)) : "", fl[0], fl[1]);
-    }
-
-    auto dump = [&](const char* title, std::uint64_t base, int len) {
-        std::fprintf(f, "\n== %s %llX\n", title, static_cast<unsigned long long>(base));
-        if (base == 0)
-            return;
-        for (int off = 0; off < len; off += 8) {
-            std::uint64_t q = 0;
-            if (!rd(base + off, q))
-                break;
-            float fl[2];
-            std::memcpy(fl, &q, 8);
-            char nb[16];
-            const int c = classify_ptr(q, g_player);
-            std::fprintf(f, "+%03X %016llX %s%s %g %g\n", off, static_cast<unsigned long long>(q),
-                         in_image(q) ? "IMG " : "", c >= 0 ? obj_name(c, nb, sizeof(nb)) : "", fl[0], fl[1]);
-        }
-    };
-    dump("anim context X", g_anim_x, 0x200);
-    dump("anim node", g_anim_node, 0x460);
-    dump("phys object", g_phys_obj, 0x200);
-    {
-        std::uint64_t body = 0;
-        if (g_phys_obj != 0)
-            rd(g_phys_obj + 0x20, body);
-        dump("phys object +20 (collider)", body, 0x300);
-    }
-
-    std::fprintf(f, "\n== watch phases\n");
-    for (int p = 0; p < g_nphases; ++p)
-        for (int w = 0; w < g_phases[p].n; ++w)
-            std::fprintf(f, "phase %d watch %d %s %llX %s\n", p, w, g_phases[p].w[w].rw == 1 ? "W " : "RW",
-                         static_cast<unsigned long long>(g_phases[p].w[w].addr), g_phases[p].w[w].label);
-
-    std::fprintf(f, "\n== watch hits total %llu dropped %llu\n",
-                 static_cast<unsigned long long>(g_watch_total.load()),
-                 static_cast<unsigned long long>(g_watch_dropped.load()));
-    std::fprintf(f, "format: phase which pc_rva count player_hits ctx(reg obj) tids | stacks (P=player ctx)\n");
-    for (int phase = 0; phase < g_nphases; ++phase) {
-        for (int which = 0; which < g_phases[phase].n; ++which) {
-            std::fprintf(f, "-- phase %d watch %d: %s\n", phase, which, g_phases[phase].w[which].label);
-            for (auto& s : g_watch) {
-                const std::uint64_t k = s.key.load();
-                if (k == 0)
-                    continue;
-                if (static_cast<int>(k >> 40) != phase + 1 || static_cast<int>((k >> 36) & 0xF) != which)
-                    continue;
-                char nb[16];
-                const std::uint64_t site = dt_stub_site(s.pc_abs);
-                std::fprintf(f, "%d %d %08llX%s%07llX n=%llu w=%llu p=%llu ctx=%s:%s tids=%u,%u,%u,%u\n", phase, which,
-                             static_cast<unsigned long long>(k & 0xFFFFFFFFFull), site ? " stub-of " : " ",
-                             static_cast<unsigned long long>(site ? site - b : 0),
-                             static_cast<unsigned long long>(s.count.load()),
-                             static_cast<unsigned long long>(s.win_hits.load()),
-                             static_cast<unsigned long long>(s.player_hits.load()),
-                             s.ctx_reg >= 0 ? kRegNames[s.ctx_reg] : "-",
-                             obj_name(s.ctx_obj, nb, sizeof(nb)), s.tids[0], s.tids[1], s.tids[2], s.tids[3]);
-                const bool quiet = g_cfg_probe == 5 && phase == 1 && s.win_hits.load() == 0 && s.player_hits.load() == 0;
-                for (int st = 0; st < 4 && !quiet; ++st) {
-                    if (s.nframes[st] == 0)
-                        continue;
-                    std::fprintf(f, "    %s", s.is_player_stack[st] ? "P" : " ");
-                    write_frames(f, s.frames[st], s.nframes[st]);
-                    std::fprintf(f, "\n");
-                }
-            }
-        }
-    }
-
-    std::fprintf(f, "\n== task FSM updates total %llu\n", static_cast<unsigned long long>(g_fsm_total.load()));
-    std::fprintf(f, "format: tree tree_vt calls dt_min dt_max ret_rva tid tree_match task_vt task_match\n");
-    for (auto& s : g_fsm) {
-        const std::uint64_t t = s.tree.load();
-        if (t == 0)
-            continue;
-        char n1[16], n2[16];
-        std::fprintf(f, "%llX vt=%llX n=%llu dt=%.6f..%.6f ret=%08X tid=%u tree@%d:%s task_vt=%llX task@%d:%s\n",
-                     static_cast<unsigned long long>(t),
-                     static_cast<unsigned long long>(in_image(s.tree_vt) ? s.tree_vt - b : s.tree_vt),
-                     static_cast<unsigned long long>(s.calls.load()), s.dt_min, s.dt_max, s.ret_rva, s.tid,
-                     s.tree_match, obj_name(s.tree_match_obj, n1, sizeof(n1)),
-                     static_cast<unsigned long long>(in_image(s.task_vt) ? s.task_vt - b : s.task_vt),
-                     s.task_match, obj_name(s.task_match_obj, n2, sizeof(n2)));
-    }
-    std::fclose(f);
-    logf("quicksilver probe: report written to %s", path);
-}
-
-void free_scan_buffers()
-{
-    if (g_snap_prev)
-        VirtualFree(g_snap_prev, 0, MEM_RELEASE);
-    if (g_snap_cur)
-        VirtualFree(g_snap_cur, 0, MEM_RELEASE);
-    if (g_stats)
-        VirtualFree(g_stats, 0, MEM_RELEASE);
-    g_snap_prev = g_snap_cur = nullptr;
-    g_stats = nullptr;
-    ramp_free_arrays();
-}
-
-void finish_probe()
-{
-    disarm();
-    g_fsm_capture.store(false);
-    g_state.probe_done = true;
-    g_state.probe_stage = 3;
-    write_report();
-    free_scan_buffers();
-}
-
-// Stage 0: wait for slow-mo + movement. Stage 1: snapshot his memory graph for
-// 12 frames and classify every float by how it moves against game time.
-// Stage 2: run the watch phases. Then write the report.
-// probe=2: one shot while he accelerates from standstill in slow-mo. Watches who
-// writes his move speed state (comp2C+0x1490 value, +0x149C gait, +0x1540
-// desired), heading (+0x1318) and commanded velocity (comp32+0x620), then who
-// reads the move speed. Report: bin\quicksilver_probe.txt.
-void build_ramp_phases()
-{
-    std::memset(g_phases, 0, sizeof(g_phases));
-    g_nphases = 0;
-    const std::uint64_t c2c = g_player.comp[0x2C];
-    const std::uint64_t c32 = g_player.comp[0x32];
-    PhaseDef& p0 = g_phases[g_nphases++];
-    p0.ticks = 8;
-    if (c2c != 0) {
-        add_watch(p0, c2c + 0x1490, 1, 4, "comp2C+1490 move speed value (writers)");
-        add_watch(p0, c2c + 0x149C, 1, 4, "comp2C+149C move gait (writers)");
-        add_watch(p0, c2c + 0x1540, 1, 4, "comp2C+1540 desired move speed (writers)");
-    }
-    if (c32 != 0)
-        add_watch(p0, c32 + 0x620, 1, 8, "comp32+620 commanded velocity (writers)");
-    PhaseDef& p1 = g_phases[g_nphases++];
-    p1.ticks = 8;
-    if (c2c != 0) {
-        add_watch(p1, c2c + 0x1490, 3, 4, "comp2C+1490 move speed value (readers)");
-        add_watch(p1, c2c + 0x1318, 1, 4, "comp2C+1318 move heading (writers)");
-    }
-    if (c32 != 0)
-        add_watch(p1, c32 + 0x620, 3, 8, "comp32+620 commanded velocity (readers)");
-}
-
-void ramp_probe_tick(float speed)
-{
-    if (g_state.probe_stage == 0) {
-        if (!g_state.slow || speed < 0.05f || speed > 3.0f)
-            return;
-        if (!resolve_player(g_player) || g_player.ped == 0) {
-            logf("quicksilver probe: player not resolved");
-            g_state.probe_done = true;
-            return;
-        }
-        g_state.tick_tid = GetCurrentThreadId();
-        g_phys_obj = resolve_phys(g_player.ped);
-        g_fsm_capture.store(true);
-        build_ramp_phases();
-        logf("quicksilver probe: ramp probe start at speed %.2f (comp2C %llX comp32 %llX), %d phases",
-             static_cast<double>(speed), static_cast<unsigned long long>(g_player.comp[0x2C]),
-             static_cast<unsigned long long>(g_player.comp[0x32]), g_nphases);
-        if (g_veh)
-            RemoveVectoredExceptionHandler(g_veh);
-        g_veh = AddVectoredExceptionHandler(1, &veh_handler);
-        g_state.probe_phase = 0;
-        g_state.probe_tick = 0;
-        g_state.probe_stage = 2;
-        if (!arm_phase(0))
-            finish_probe();
-        return;
-    }
-    if (g_state.probe_stage == 2) {
-        if (++g_state.probe_tick < g_phases[g_state.probe_phase].ticks)
-            return;
-        g_state.probe_tick = 0;
-        if (++g_state.probe_phase < g_nphases && arm_phase(g_state.probe_phase))
-            return;
-        finish_probe();
-    }
-}
-
-template <typename T>
-T* valloc(std::size_t n)
-{
-    return static_cast<T*>(VirtualAlloc(nullptr, n * sizeof(T), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-}
-
-struct FtzScope { // flush denormals (pointer halves read as floats) while scanning
-    unsigned int old;
-    FtzScope() : old(_mm_getcsr()) { _mm_setcsr(old | 0x8040u); }
-    ~FtzScope() { _mm_setcsr(old); }
-};
-
-bool ramp_setup()
-{
-    if (!resolve_player(g_player) || g_player.ped == 0)
-        return false;
-    g_state.tick_tid = GetCurrentThreadId();
-    g_phys_obj = resolve_phys(g_player.ped);
-    g_snap_prev = valloc<float>(kMaxFloats);
-    g_snap_cur = valloc<float>(kMaxFloats);
-    g_rsx = valloc<float>(kMaxFloats);
-    g_rsxx = valloc<float>(kMaxFloats);
-    g_rsxy = valloc<float>(kMaxFloats);
-    g_ridle = valloc<std::uint8_t>(kMaxFloats);
-    if (!g_snap_prev || !g_snap_cur || !g_rsx || !g_rsxx || !g_rsxy || !g_ridle)
-        return false;
-    build_graph();
-    snapshot(g_snap_prev);
-    return g_nblocks > 0;
-}
-
-// Standing: mark what changes (after the settle period), keep the newest snapshot as the baseline.
-void ramp_standing_snapshot(bool mark)
-{
-    snapshot(g_snap_cur);
-    if (mark) {
-        for (int bi = 0; bi < g_nblocks; ++bi) {
-            const Block& b = g_blocks[bi];
-            if (b.dead)
-                continue;
-            const auto* a = reinterpret_cast<const std::uint32_t*>(g_snap_prev + b.first);
-            const auto* c = reinterpret_cast<const std::uint32_t*>(g_snap_cur + b.first);
-            std::uint8_t* idle = g_ridle + b.first;
-            for (std::uint32_t j = 0; j < b.size / 4; ++j)
-                if (a[j] != c[j])
-                    idle[j] = 1;
-        }
-    }
-    float* t = g_snap_prev;
-    g_snap_prev = g_snap_cur;
-    g_snap_cur = t;
-}
-
-void ramp_accumulate(float y)
-{
-    FtzScope ftz;
-    snapshot(g_snap_cur);
-    for (int bi = 0; bi < g_nblocks; ++bi) {
-        const Block& b = g_blocks[bi];
-        if (b.dead)
-            continue;
-        const float* x0 = g_snap_prev + b.first;
-        const float* c = g_snap_cur + b.first;
-        const std::uint8_t* idle = g_ridle + b.first;
-        float* sx = g_rsx + b.first;
-        float* sxx = g_rsxx + b.first;
-        float* sxy = g_rsxy + b.first;
-        for (std::uint32_t j = 0; j < b.size / 4; ++j) {
-            if (idle[j])
-                continue;
-            const float a = x0[j];
-            const float v = c[j];
-            if (!(std::fabs(a) < 1e6f) || !(std::fabs(v) < 1e6f))
-                continue;
-            const float x = v - a;
-            sx[j] += x;
-            sxx[j] += x * x;
-            sxy[j] += x * y;
-        }
-    }
-    g_rsy += y;
-    g_rsyy += static_cast<double>(y) * y;
-    ++g_rn;
-}
-
-// Values we already know are downstream of the ramp: his velocity / speed copies and physics.
-bool ramp_known(int block, std::uint64_t addr)
-{
-    const Block& b = g_blocks[block];
-    const std::uint64_t off = addr - b.addr;
-    if (b.root == 0x2000)
-        return true; // physics object, collider and below
-    if (b.parent >= 0)
-        return false;
-    return (b.root == 0x32 && off >= 0x600 && off < 0x640) || (b.root == 0x2C && off >= 0x1480 && off < 0x14B0) ||
-           (b.root == 0x06 && off >= 0x10 && off < 0x20);
-}
-
-void ramp_rank()
-{
-    struct Pick {
-        std::uint64_t addr;
-        int block;
-        float r, x0, x1;
-    };
-    constexpr int kPool = 768;
-    static Pick pool[kPool];
-    int np = 0;
-    g_nrc = 0;
-    const double n = g_rn;
-    const double sy = g_rsy;
-    const double vy = n * g_rsyy - sy * sy;
-    if (g_rn < 2 || vy <= 1e-9)
-        return;
-    FtzScope ftz;
-    for (int bi = 0; bi < g_nblocks; ++bi) {
-        const Block& b = g_blocks[bi];
-        if (b.dead)
-            continue;
-        for (std::uint32_t j = 0; j < b.size / 4; ++j) {
-            const std::uint32_t k = b.first + j;
-            if (g_ridle[k])
-                continue;
-            const float x0 = g_snap_prev[k];
-            const float x1 = g_snap_cur[k];
-            if (!(std::fabs(x0) < 200.0f) || !(std::fabs(x1) < 200.0f) || std::fabs(x1 - x0) < 1e-3f)
-                continue;
-            const double sx = g_rsx[k];
-            const double vx = n * g_rsxx[k] - sx * sx;
-            if (!(vx > 1e-12))
-                continue;
-            const double r = (n * g_rsxy[k] - sx * sy) / std::sqrt(vx * vy);
-            if (!(std::fabs(r) <= 1.0001))
-                continue;
-            const float ar = static_cast<float>(std::fabs(r));
-            if (np == kPool && ar <= std::fabs(pool[np - 1].r))
-                continue;
-            int pos = (np < kPool) ? np++ : kPool - 1;
-            while (pos > 0 && std::fabs(pool[pos - 1].r) < ar) {
-                pool[pos] = pool[pos - 1];
-                --pos;
-            }
-            pool[pos] = Pick{b.addr + 4ull * j, bi, static_cast<float>(r), x0, x1};
-        }
-    }
-    for (int i = 0; i < np && g_nrc < kRampTop; ++i) {
-        int same = 0;
-        for (int k = 0; k < g_nrc; ++k)
-            same += (g_rc[k].block == pool[i].block) ? 1 : 0;
-        if (same >= 3)
-            continue;
-        RampCand& c = g_rc[g_nrc++];
-        c.addr = pool[i].addr;
-        c.block = pool[i].block;
-        c.r = pool[i].r;
-        c.x0 = pool[i].x0;
-        c.x1 = pool[i].x1;
-        c.known = ramp_known(c.block, c.addr);
-        std::memset(c.series, 0, sizeof(c.series));
-    }
-}
-
-void build_ramp_watch_phases()
-{
-    std::memset(g_phases, 0, sizeof(g_phases));
-    g_nphases = 0;
-    int taken = 0;
-    for (int i = 0; i < g_nrc && taken < kRampWatch && g_nphases < kMaxPhases; ++i) {
-        const RampCand& c = g_rc[i];
-        if (c.known)
-            continue;
-        int same = 0;
-        for (int k = 0; k < i; ++k)
-            same += (!g_rc[k].known && g_rc[k].block == c.block) ? 1 : 0;
-        if (same >= 2)
-            continue;
-        if (g_nphases == 0 || g_phases[g_nphases - 1].n >= 4) {
-            g_phases[g_nphases].ticks = 0;
-            ++g_nphases;
-        }
-        char bp[96];
-        block_path(c.block, bp, sizeof(bp));
-        add_watch(g_phases[g_nphases - 1], c.addr, 1, 4, "ramp #%02d r=%+.3f %s:+%llX (writers)", i,
-                  static_cast<double>(c.r), bp, static_cast<unsigned long long>(c.addr - g_blocks[c.block].addr));
-        ++taken;
-    }
-}
-
-void ramp_rank_and_plan()
-{
-    ramp_rank();
-    logf("quicksilver probe: ramp correlation done (%d ticks, %.1f s, speed %.2f -> %.2f): %d candidates", g_rlen[0],
-         g_rmove_t, static_cast<double>(g_rspeed[0][0]), static_cast<double>(g_rspeed[0][g_rlen[0] - 1]), g_nrc);
-    for (int i = 0; i < g_nrc && i < 12; ++i) {
-        char bp[96];
-        block_path(g_rc[i].block, bp, sizeof(bp));
-        logf("quicksilver probe:   #%d%s r=%+.3f %.4f -> %.4f %s:+%llX", i, g_rc[i].known ? "*" : "",
-             static_cast<double>(g_rc[i].r), static_cast<double>(g_rc[i].x0), static_cast<double>(g_rc[i].x1), bp,
-             static_cast<unsigned long long>(g_rc[i].addr - g_blocks[g_rc[i].block].addr));
-    }
-    ramp_free_arrays();
-    for (float** a : {&g_snap_prev, &g_snap_cur}) {
-        if (*a)
-            VirtualFree(*a, 0, MEM_RELEASE);
-        *a = nullptr;
-    }
-    g_rpass = 1;
-    build_ramp_watch_phases();
-    g_rphase = -1;
-    g_rphase_next = 0;
-    g_rwatch_done = g_nphases == 0;
-    logf("quicksilver probe: %d watch phases on the best candidates while he moves; then stop, stand 1 s and run "
-         "again for their curves",
-         g_nphases);
-}
-
-void ramp_arm(int phase)
-{
-    if (g_veh)
-        RemoveVectoredExceptionHandler(g_veh);
-    g_veh = AddVectoredExceptionHandler(1, &veh_handler);
-    if (arm_phase(phase)) {
-        g_rphase = phase;
-        g_rphase_t = 0.0;
-    } else {
-        g_rphase = -1;
-        g_rphase_next = g_nphases;
-        g_rwatch_done = true;
-        logf("quicksilver probe: watch phase %d could not be armed", phase);
-    }
-}
-
-// While he moves: one watch phase after the other, kRampPhaseS each.
-void ramp_watch_step(double step)
-{
-    if (g_rwatch_done)
-        return;
-    if (g_rphase < 0) {
-        if (g_rphase_next < g_nphases)
-            ramp_arm(g_rphase_next);
-        return;
-    }
-    g_rphase_t += step;
-    if (g_rphase_t < kRampPhaseS)
-        return;
-    g_rphase_next = g_rphase + 1;
-    if (g_rphase_next < g_nphases) {
-        ramp_arm(g_rphase_next);
-        return;
-    }
-    disarm();
-    g_rphase = -1;
-    g_rwatch_done = true;
-    write_report();
-    logf("quicksilver probe: watches done (%llu hits), report written", static_cast<unsigned long long>(g_watch_total.load()));
-}
-
-void ramp_finish_if_done()
-{
-    if (g_rpass >= 2 && g_rwatch_done) {
-        logf("quicksilver probe: ramp hunter done");
-        finish_probe();
-    }
-}
-
-void ramp_run_end(const char* why)
-{
-    State& st = g_state;
-    if (g_rrec == 0) {
-        if (g_rmove_t >= kRampMinS) {
-            ramp_rank_and_plan();
-        } else {
-            ++g_raborts;
-            logf("quicksilver probe: correlation start discarded (%s after %.1f s)", why, g_rmove_t);
-            snapshot(g_snap_prev);
-        }
-    } else if (g_rrec == 1) {
-        if (g_rmove_t >= kRampMinS) {
-            g_rpass = 2;
-            logf("quicksilver probe: curve capture done (%d ticks, %.1f s)", g_rlen[1], g_rmove_t);
-        } else {
-            ++g_raborts;
-            g_rlen[1] = 0;
-            logf("quicksilver probe: curve start discarded (%s after %.1f s)", why, g_rmove_t);
-        }
-    }
-    g_rrec = -1;
-    if (g_rphase >= 0) { // rerun the interrupted phase next time he moves
-        disarm();
-        g_rphase_next = g_rphase;
-        g_rphase = -1;
-    }
-    st.probe_stage = 1;
-    g_rstill_t = 0.0;
-    ramp_finish_if_done();
-}
-
-void ramp_hunt_tick(float speed, double step)
-{
-    State& st = g_state;
-    if (st.probe_stage == 0) {
-        if (!st.slow || speed > 0.05f) {
-            g_rstill_t = 0.0;
-            return;
-        }
-        g_rstill_t += step;
-        if (g_rstill_t < 1.0)
-            return;
-        if (!ramp_setup()) {
-            logf("quicksilver probe: ramp hunter setup failed (graph %d blocks)", g_nblocks);
-            st.probe_done = true;
-            free_scan_buffers();
-            return;
-        }
-        std::memset(g_ridle, 0, kMaxFloats);
-        g_rpass = 0;
-        g_rrec = -1;
-        g_rstill_t = 0.0;
-        st.probe_stage = 1;
-        logf("quicksilver probe: ramp hunter armed (graph %d blocks, %zu floats): stand 3 s, run 8 s, stop, stand 2 s, "
-             "run 5 s",
-             g_nblocks, g_nfloats);
-        return;
-    }
-    if (!st.slow) {
-        if (st.probe_stage == 2)
-            ramp_run_end("slow-mo off");
-        g_rstill_t = 0.0;
-        return;
-    }
-    if (st.probe_stage == 1) {
-        if (speed < 0.05f) {
-            if (g_rpass == 0)
-                ramp_standing_snapshot(g_rstill_t >= kRampSettleS);
-            g_rstill_t += step;
-            return;
-        }
-        const bool from_rest = g_rstill_t >= (g_rpass == 0 ? kRampStand0S : kRampStand1S);
-        const double stood = g_rstill_t;
-        g_rstill_t = 0.0;
-        g_rmove_t = 0.0;
-        g_rrec = (from_rest && g_rpass < 2) ? g_rpass : -1;
-        if (g_rrec < 0 && (g_rpass == 0 || g_rwatch_done)) {
-            if (g_rpass == 0)
-                snapshot(g_snap_prev); // moved without a long enough stand: rebaseline, keep waiting
-            return;
-        }
-        st.probe_stage = 2;
-        ++g_rstarts;
-        g_rlen[g_rrec >= 0 ? g_rrec : 1] = g_rrec >= 0 ? 0 : g_rlen[1];
-        if (g_rrec == 0) {
-            std::memset(g_rsx, 0, kMaxFloats * sizeof(float));
-            std::memset(g_rsxx, 0, kMaxFloats * sizeof(float));
-            std::memset(g_rsxy, 0, kMaxFloats * sizeof(float));
-            g_rsy = g_rsyy = 0.0;
-            g_rn = 0;
-        }
-        logf("quicksilver probe: run start at speed %.2f after %.1f s standing (%s)", static_cast<double>(speed), stood,
-             g_rrec == 0 ? "correlation" : g_rrec == 1 ? "curve" : "watches only");
-    }
-    if (st.probe_stage != 2)
-        return;
-    if (speed < 0.05f) {
-        ramp_run_end("stopped");
-        return;
-    }
-    g_rmove_t += step;
-    if (g_rrec == 0) {
-        const int n = g_rlen[0];
-        g_rspeed[0][n] = speed;
-        ramp_accumulate(speed);
-        g_rlen[0] = n + 1;
-        if (g_rmove_t >= kRampPass0S || g_rlen[0] >= kRampTicks) {
-            g_rrec = -1;
-            ramp_rank_and_plan();
-            if (g_nrc == 0) {
-                finish_probe();
-                return;
-            }
-        }
-    } else if (g_rrec == 1) {
-        const int n = g_rlen[1];
-        g_rspeed[1][n] = speed;
-        for (int i = 0; i < g_nrc; ++i) {
-            float v = 0.0f;
-            rd(g_rc[i].addr, v);
-            g_rc[i].series[n] = v;
-        }
-        g_rlen[1] = n + 1;
-        if (g_rlen[1] >= kRampTicks) {
-            g_rrec = -1;
-            g_rpass = 2;
-            logf("quicksilver probe: curve capture done (%d ticks)", g_rlen[1]);
-        }
-    }
-    if (g_rpass >= 1)
-        ramp_watch_step(step);
-    ramp_finish_if_done();
-}
-
-
-constexpr int kBbMaxKeys = 2048;
-constexpr int kBbMap = 8192;
-constexpr int kBbTicks = 600;
-constexpr double kBbRankS = 3.0;     // pick the watch targets this far into the start (capture goes on)
-constexpr double kBbRecS = 8.0;      // capture length from the start
-constexpr double kBbStandS = 2.0;    // standing seconds before the capture start
-constexpr double kBbPhaseS = 0.35;   // per watch phase
-constexpr int kBbWatch = 16;
-constexpr std::uintptr_t kGameMsRva = 0x0ABBEF40u;
-
-struct BbKey {
-    std::uint64_t key;
-    std::uint64_t addr;  // value address at the last snapshot
-    std::uint32_t flags; // entry +0xC
-    std::uint32_t base;  // value at the last standing snapshot
-    std::uint32_t idle;  // changes while standing (after 1 s)
-    float r;             // correlation with his speed over the capture
-    float k;             // least-squares value / speed
-    std::uint8_t seen_stand;
-    std::uint8_t derived; // value == speed * k (copy of the move speed)
-    std::uint8_t changed;
-    std::uint8_t pad_;
-    std::uint32_t series[kBbTicks];
-    std::uint8_t present[kBbTicks];
-};
-BbKey* g_bb = nullptr;
-std::int32_t* g_bbmap = nullptr;
-int g_bbn = 0;
-std::uintptr_t g_bb_buf = 0;
-int g_bb_groups = 0, g_bb_entries = 0;
-int g_bb_len = 0;
-float g_bb_speed[kBbTicks], g_bb_cmd[kBbTicks], g_bb_dt[kBbTicks], g_bb_t[kBbTicks];
-std::uint32_t g_bb_ms[kBbTicks];
-double g_bb_still = 0.0, g_bb_move = 0.0;
-int g_bb_starts = 0, g_bb_aborts = 0;
-bool g_bb_recorded = false;
-bool g_bb_planned = false;
-int g_bb_order[kBbMaxKeys];
-int g_bb_nchanged = 0;
-int g_bb_phase = -1, g_bb_phase_next = 0;
-double g_bb_phase_t = 0.0;
-bool g_bb_watch_done = false;
-
-float bbf(std::uint32_t u)
-{
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-int bb_find(std::uint64_t key)
-{
-    int i = static_cast<int>(((key * 0x9E3779B97F4A7C15ull) >> 51) & (kBbMap - 1));
-    for (int n = 0; n < kBbMap; ++n, i = (i + 1) & (kBbMap - 1)) {
-        const int v = g_bbmap[i];
-        if (v == 0) {
-            if (g_bbn >= kBbMaxKeys)
-                return -1;
-            g_bb[g_bbn].key = key;
-            g_bbmap[i] = ++g_bbn;
-            return g_bbn - 1;
-        }
-        if (g_bb[v - 1].key == key)
-            return v - 1;
-    }
-    return -1;
-}
-
-// 0x4E6EA40 (entity id -> per-entity anim data) in C; blackboard at +0x40.
-std::uintptr_t bb_resolve(std::uintptr_t ped)
-{
-    const std::uintptr_t b = g_state.image_base;
-    std::uint32_t id = 0, mul = 0;
-    std::uint64_t tbl = 0, pool = 0, stride = 0, base = 0;
-    if (!rd(ped + 0x9C, id) || (id & 0x3E0000u) != 0x60000u)
-        return 0;
-    if (!rd(b + 0x0ABBEECCu, mul) || !rd(b + 0x0ABBEED8u, tbl) || !rd(b + 0x0ABBEEE8u, pool) || tbl == 0 || pool == 0)
-        return 0;
-    const std::uint32_t idx = (id & 0x1FFFFu) * mul + 0xCu;
-    std::uint16_t e = 0;
-    if (!rd(tbl + 2ull * idx, e) || e == 0xFFFF)
-        return 0;
-    if (!rd(pool + 0xC8, stride) || !rd(pool + 0xC0, base) || base == 0)
-        return 0;
-    return static_cast<std::uintptr_t>(e * stride + base + 0x40);
-}
-
-// rec >= 0: store each value at capture tick rec; rec < 0: standing (mark: count changes).
-int bb_snapshot(int rec, bool mark)
-{
-    std::uint32_t groups = 0;
-    std::uint64_t tab = 0;
-    if (!rd(g_bb_buf + 0x2570, groups) || !rd(g_bb_buf + 0x2580, tab) || groups == 0 || groups > 4096 ||
-        (groups & (groups - 1)) != 0 || tab == 0)
-        return -1;
-    static std::uint8_t grp[0x110];
-    int n = 0;
-    for (std::uint32_t g = 0; g < groups; ++g) {
-        if (!safe_copy(grp, reinterpret_cast<const void*>(tab + 0x110ull * g), 0x110))
-            return -1;
-        for (int s = 0; s < 16; ++s) {
-            if ((grp[s] & 0x80) != 0)
-                continue; // empty or deleted
-            const std::uint8_t* e = grp + 0x10 + 16 * s;
-            std::uint64_t key = 0;
-            std::uint32_t val = 0, fl = 0;
-            std::memcpy(&key, e, 8);
-            std::memcpy(&val, e + 8, 4);
-            std::memcpy(&fl, e + 12, 4);
-            const int ki = bb_find(key);
-            if (ki < 0)
-                continue;
-            BbKey& k = g_bb[ki];
-            k.addr = tab + 0x110ull * g + 0x10 + 16ull * s + 8;
-            k.flags = fl;
-            if (rec >= 0) {
-                k.series[rec] = val;
-                k.present[rec] = 1;
-            } else {
-                if (mark && k.seen_stand && k.base != val)
-                    ++k.idle;
-                k.base = val;
-                k.seen_stand = 1;
-            }
-            ++n;
-        }
-    }
-    g_bb_groups = static_cast<int>(groups);
-    g_bb_entries = n;
-    return n;
-}
-
-void bb_rank()
-{
-    const int L = g_bb_len;
-    g_bb_nchanged = 0;
-    for (int i = 0; i < g_bbn; ++i) {
-        BbKey& k = g_bb[i];
-        k.r = 0.0f;
-        k.k = 0.0f;
-        k.derived = 0;
-        k.changed = 0;
-        int np = 0;
-        double sx = 0, sxx = 0, sxy = 0, sy = 0, syy = 0;
-        float mn = 1e30f, mx = -1e30f;
-        bool ok = true;
-        for (int t = 0; t < L && ok; ++t) {
-            if (!k.present[t])
-                continue;
-            const float x = bbf(k.series[t]);
-            if (!std::isfinite(x) || std::fabs(x) > 1e7f) {
-                ok = false;
-                break;
-            }
-            const double y = g_bb_speed[t];
-            ++np;
-            sx += x;
-            sxx += static_cast<double>(x) * x;
-            sxy += x * y;
-            sy += y;
-            syy += y * y;
-            mn = (std::min)(mn, x);
-            mx = (std::max)(mx, x);
-        }
-        if (!ok || np < 3)
-            continue;
-        if (!(mx - mn > 1e-6f * (std::max)(1.0f, std::fabs(mx))))
-            continue;
-        k.changed = 1;
-        const double vx = sxx - sx * sx / np, vy = syy - sy * sy / np, cxy = sxy - sx * sy / np;
-        k.r = (vx > 0 && vy > 0) ? static_cast<float>(cxy / std::sqrt(vx * vy)) : 0.0f;
-        if (syy > 0) {
-            const double kk = sxy / syy;
-            const double res = (std::max)(0.0, sxx - 2 * kk * sxy + kk * kk * syy);
-            const double rms = std::sqrt(res / np);
-            k.k = static_cast<float>(kk);
-            if (rms < 0.02 * (std::fabs(kk) * sy / np) + 1e-6)
-                k.derived = 1;
-        }
-        g_bb_order[g_bb_nchanged++] = i;
-    }
-    std::sort(g_bb_order, g_bb_order + g_bb_nchanged,
-              [](int a, int b) { return std::fabs(g_bb[a].r) > std::fabs(g_bb[b].r); });
-}
-
-void bb_plan()
-{
-    const int L = g_bb_len;
-    logf("quicksilver probe: blackboard ranked at %d ticks, %.1f s (speed %.2f -> %.2f): %d keys, %d changed", L,
-         g_bb_move, static_cast<double>(g_bb_speed[0]), static_cast<double>(g_bb_speed[L - 1]), g_bbn, g_bb_nchanged);
-    for (int j = 0; j < g_bb_nchanged && j < 16; ++j) {
-        const BbKey& k = g_bb[g_bb_order[j]];
-        int t0 = 0, t1 = L - 1;
-        while (t0 < L && !k.present[t0])
-            ++t0;
-        while (t1 > 0 && !k.present[t1])
-            --t1;
-        logf("quicksilver probe:   bb %08X:%08X r=%+.3f%s %.4f -> %.4f (stand %.4f, idle %u)",
-             static_cast<unsigned>(k.key >> 32), static_cast<unsigned>(k.key), static_cast<double>(k.r),
-             k.derived ? " =speed*k" : "", static_cast<double>(t0 < L ? bbf(k.series[t0]) : 0.0f),
-             static_cast<double>(bbf(k.series[t1])), static_cast<double>(bbf(k.base)), k.idle);
-    }
-    std::memset(g_phases, 0, sizeof(g_phases));
-    g_nphases = 0;
-    int taken = 0;
-    for (int j = 0; j < g_bb_nchanged && taken < kBbWatch && g_nphases < kMaxPhases; ++j) {
-        const BbKey& k = g_bb[g_bb_order[j]];
-        if (k.derived || k.idle >= 3 || std::fabs(k.r) < 0.3f)
-            continue;
-        if (g_nphases == 0 || g_phases[g_nphases - 1].n >= 4) {
-            g_phases[g_nphases].ticks = 0;
-            ++g_nphases;
-        }
-        add_watch(g_phases[g_nphases - 1], k.addr, 1, 4, "bb %08X:%08X r=%+.3f (writers, keyed by caller)",
-                  static_cast<unsigned>(k.key >> 32), static_cast<unsigned>(k.key), static_cast<double>(k.r));
-        ++taken;
-    }
-    g_bb_phase = -1;
-    g_bb_phase_next = 0;
-    g_bb_watch_done = g_nphases == 0;
-    g_bb_planned = true;
-    logf("quicksilver probe: %d watch phases on blackboard entries while he keeps moving", g_nphases);
-}
-
-void bb_arm(int phase)
-{
-    if (g_veh)
-        RemoveVectoredExceptionHandler(g_veh);
-    g_veh = AddVectoredExceptionHandler(1, &veh_handler);
-    if (arm_phase(phase)) {
-        g_bb_phase = phase;
-        g_bb_phase_t = 0.0;
-    } else {
-        g_bb_phase = -1;
-        g_bb_phase_next = g_nphases;
-        g_bb_watch_done = true;
-        logf("quicksilver probe: watch phase %d could not be armed", phase);
-    }
-}
-
-void bb_watch_step(double step)
-{
-    if (g_bb_watch_done)
-        return;
-    if (g_bb_phase < 0) {
-        if (g_bb_phase_next < g_nphases)
-            bb_arm(g_bb_phase_next);
-        return;
-    }
-    g_bb_phase_t += step;
-    if (g_bb_phase_t < kBbPhaseS)
-        return;
-    g_bb_phase_next = g_bb_phase + 1;
-    if (g_bb_phase_next < g_nphases) {
-        bb_arm(g_bb_phase_next);
-        return;
-    }
-    disarm();
-    g_bb_phase = -1;
-    g_bb_watch_done = true;
-}
-
-void bb_run_end(const char* why)
-{
-    State& st = g_state;
-    if (!g_bb_recorded) {
-        if (g_bb_planned || (g_bb_move >= 1.0 && g_bb_len >= 3)) {
-            g_bb_recorded = true;
-            bb_rank();
-            if (!g_bb_planned)
-                bb_plan();
-            logf("quicksilver probe: blackboard capture ended (%s, %d ticks, %.1f s)", why, g_bb_len, g_bb_move);
-        } else {
-            ++g_bb_aborts;
-            logf("quicksilver probe: blackboard capture discarded (%s after %.1f s)", why, g_bb_move);
-            g_bb_len = 0;
-            for (int i = 0; i < g_bbn; ++i)
-                std::memset(g_bb[i].present, 0, sizeof(g_bb[i].present));
-        }
-    }
-    if (g_bb_phase >= 0) { // rerun the interrupted phase next time he moves
-        disarm();
-        g_bb_phase_next = g_bb_phase;
-        g_bb_phase = -1;
-    }
-    st.probe_stage = 1;
-    g_bb_still = 0.0;
-    if (g_bb_recorded && g_bb_watch_done) {
-        finish_probe();
-        logf("quicksilver probe: DONE, report written - send vise.log and quicksilver_probe.txt");
-    }
-}
-
-void bb_hunt_tick(float speed, double step)
-{
-    State& st = g_state;
-    if (st.probe_stage == 0) {
-        if (!st.slow || speed > 0.05f) {
-            g_bb_still = 0.0;
-            return;
-        }
-        g_bb_still += step;
-        if (g_bb_still < 1.0)
-            return;
-        if (!resolve_player(g_player) || g_player.ped == 0) {
-            logf("quicksilver probe: player not resolved");
-            st.probe_done = true;
-            return;
-        }
-        st.tick_tid = GetCurrentThreadId();
-        g_phys_obj = resolve_phys(g_player.ped);
-        g_bb_buf = bb_resolve(g_player.ped);
-        if (g_bb == nullptr)
-            g_bb = valloc<BbKey>(kBbMaxKeys);
-        if (g_bbmap == nullptr)
-            g_bbmap = valloc<std::int32_t>(kBbMap);
-        if (g_bb_buf == 0 || g_bb == nullptr || g_bbmap == nullptr || bb_snapshot(-1, false) <= 0) {
-            logf("quicksilver probe: blackboard not found (ped %llX buf %llX)",
-                 static_cast<unsigned long long>(g_player.ped), static_cast<unsigned long long>(g_bb_buf));
-            st.probe_done = true;
-            return;
-        }
-        g_hit_by_caller = true;
-        g_bb_still = 0.0;
-        st.probe_stage = 1;
-        logf("quicksilver probe: blackboard hunter armed (blackboard %llX: %d groups, %d entries): stand still 2 s, then "
-             "hold forward until the log says DONE",
-             static_cast<unsigned long long>(g_bb_buf), g_bb_groups, g_bb_entries);
-        return;
-    }
-    if (!st.slow) {
-        if (st.probe_stage == 2)
-            bb_run_end("slow-mo off");
-        g_bb_still = 0.0;
-        return;
-    }
-    if (st.probe_stage == 1) {
-        if (speed < 0.05f) {
-            bb_snapshot(-1, g_bb_still >= 1.0);
-            g_bb_still += step;
-            return;
-        }
-        const double stood = g_bb_still;
-        g_bb_still = 0.0;
-        if (!g_bb_recorded && stood < kBbStandS)
-            return; // moved without a long enough stand: keep waiting
-        if (g_bb_recorded && g_bb_watch_done)
-            return;
-        g_bb_move = 0.0;
-        st.probe_stage = 2;
-        ++g_bb_starts;
-        logf("quicksilver probe: run start at speed %.2f after %.1f s standing (%s)", static_cast<double>(speed), stood,
-             g_bb_recorded ? "remaining watches" : "blackboard capture: keep holding forward until DONE");
-    }
-    if (st.probe_stage != 2)
-        return;
-    if (speed < 0.05f) {
-        bb_run_end("stopped");
-        return;
-    }
-    g_bb_move += step;
-    if (!g_bb_recorded) {
-        const int n = g_bb_len;
-        if (n < kBbTicks) {
-            bb_snapshot(n, false);
-            g_bb_speed[n] = speed;
-            float v0 = 0.0f, v1 = 0.0f;
-            if (g_player.comp[0x32] != 0) {
-                rd(g_player.comp[0x32] + 0x620, v0);
-                rd(g_player.comp[0x32] + 0x624, v1);
-            }
-            g_bb_cmd[n] = std::sqrt(v0 * v0 + v1 * v1);
-            std::uint32_t ms = 0;
-            float gdt = 0.0f;
-            rd(g_state.image_base + kGameMsRva, ms);
-            rd(g_state.image_base + kGameDtRva, gdt);
-            g_bb_ms[n] = ms;
-            g_bb_dt[n] = gdt;
-            g_bb_t[n] = static_cast<float>(g_bb_move);
-            g_bb_len = n + 1;
-        }
-        if (!g_bb_planned && g_bb_move >= kBbRankS) {
-            bb_rank();
-            bb_plan();
-        }
-        if (g_bb_move >= kBbRecS || g_bb_len >= kBbTicks) {
-            g_bb_recorded = true;
-            bb_rank();
-            logf("quicksilver probe: blackboard capture done (%d ticks, %.1f s)", g_bb_len, g_bb_move);
-        }
-    }
-    if (g_bb_planned)
-        bb_watch_step(step);
-    if (g_bb_recorded && g_bb_watch_done) {
-        logf("quicksilver probe: blackboard watches done (%llu hits)",
-             static_cast<unsigned long long>(g_watch_total.load()));
-        finish_probe();
-        logf("quicksilver probe: DONE, report written - send vise.log and quicksilver_probe.txt");
-    }
-}
-
-void bb_write_report(FILE* f)
-{
-    if (g_cfg_probe != 4)
-        return;
-    const int L = g_bb_len;
-    std::fprintf(f, "\n== blackboard hunter: blackboard %llX (%d groups, %d entries), %d keys, %d starts (%d discarded), "
-                    "capture %d ticks, %d changed, watch phases %d/%d\n",
-                 static_cast<unsigned long long>(g_bb_buf), g_bb_groups, g_bb_entries, g_bbn, g_bb_starts,
-                 g_bb_aborts, L, g_bb_nchanged, g_bb_phase_next, g_nphases);
-    if (g_shared)
-        std::fprintf(f, "dt windows: motion %u, task trees %u, his group %u (%u nested, patch %d, dt x%.1f), entity "
-                        "%u (%u nested); reads redirected motion %llu task trees %llu group %llu entity %llu\n",
-                     g_shared->win_open, g_shared->win2_open, g_shared->win3_open, g_shared->win3_nested,
-                     g_group_patch.active ? 1 : 0, static_cast<double>(g_shared->grp_mul), g_shared->win4_open,
-                     g_shared->win4_nested, static_cast<unsigned long long>(dtwin_reads(0)),
-                     static_cast<unsigned long long>(dtwin_reads(1)), static_cast<unsigned long long>(dtwin_reads(2)),
-                     static_cast<unsigned long long>(dtwin_reads(3)));
-    std::fprintf(f, "known: 00000000:F68E1D8B / 00000000:346C8CFB = his move speed (0x3C92130), 00000000:90DE100D = "
-                    "0x6CF720 accumulator; watch hits below are keyed by the setter's caller (frame 1)\n");
-    if (g_bb == nullptr || L == 0)
-        return;
-    const int ncol = (std::min)(16, g_bb_nchanged);
-    std::fprintf(f, "columns:\n");
-    for (int c = 0; c < ncol; ++c) {
-        const BbKey& k = g_bb[g_bb_order[c]];
-        std::fprintf(f, "  c%02d %08X:%08X r=%+.3f k=%.4f%s idle %u flags %08X stand %.5f\n", c,
-                     static_cast<unsigned>(k.key >> 32), static_cast<unsigned>(k.key), static_cast<double>(k.r),
-                     static_cast<double>(k.k), k.derived ? " =speed*k" : "", k.idle, k.flags,
-                     static_cast<double>(bbf(k.base)));
-    }
-    std::fprintf(f, " tick      t       ms        dt    speed      cmd");
-    for (int c = 0; c < ncol; ++c)
-        std::fprintf(f, "        c%02d", c);
-    for (int t = 0; t < L; ++t) {
-        std::fprintf(f, "\n%5d %6.3f %8u %9.6f %8.4f %8.4f", t, static_cast<double>(g_bb_t[t]), g_bb_ms[t],
-                     static_cast<double>(g_bb_dt[t]), static_cast<double>(g_bb_speed[t]),
-                     static_cast<double>(g_bb_cmd[t]));
-        for (int c = 0; c < ncol; ++c) {
-            const BbKey& k = g_bb[g_bb_order[c]];
-            if (k.present[t])
-                std::fprintf(f, " %10.5f", static_cast<double>(bbf(k.series[t])));
-            else
-                std::fprintf(f, "          -");
-        }
-    }
-    std::fprintf(f, "\n\nchanged keys (|r| order): key r k idle flags stand first last addr\n");
-    for (int j = 0; j < g_bb_nchanged; ++j) {
-        const BbKey& k = g_bb[g_bb_order[j]];
-        int t0 = 0, t1 = L - 1;
-        while (t0 < L && !k.present[t0])
-            ++t0;
-        while (t1 > 0 && !k.present[t1])
-            --t1;
-        std::fprintf(f, "%3d %08X:%08X r=%+.3f k=%9.4f%s idle %u flags %08X stand %.5f first %.5f last %.5f %llX\n", j,
-                     static_cast<unsigned>(k.key >> 32), static_cast<unsigned>(k.key), static_cast<double>(k.r),
-                     static_cast<double>(k.k), k.derived ? " d" : "  ", k.idle, k.flags,
-                     static_cast<double>(bbf(k.base)), static_cast<double>(t0 < L ? bbf(k.series[t0]) : 0.0f),
-                     static_cast<double>(bbf(k.series[t1])), static_cast<unsigned long long>(k.addr));
-    }
-    std::fprintf(f, "\nall keys at the end of the capture (raw hex when not a plain float):\n");
-    int col = 0;
-    for (int i = 0; i < g_bbn; ++i) {
-        const BbKey& k = g_bb[i];
-        const std::uint32_t v = k.present[L - 1] ? k.series[L - 1] : k.base;
-        const float x = bbf(v);
-        if (std::isfinite(x) && (x == 0.0f || (std::fabs(x) > 1e-20f && std::fabs(x) < 1e9f)))
-            std::fprintf(f, "%08X:%08X=%-12.5f fl%08X%s", static_cast<unsigned>(k.key >> 32),
-                         static_cast<unsigned>(k.key), static_cast<double>(x), k.flags, (++col % 4) ? "  " : "\n");
-        else
-            std::fprintf(f, "%08X:%08X=#%08X    fl%08X%s", static_cast<unsigned>(k.key >> 32),
-                         static_cast<unsigned>(k.key), v, k.flags, (++col % 4) ? "  " : "\n");
-    }
-    std::fprintf(f, "\n");
-}
-
-// ---- probe 5 (5.0): dt leaks. One 1.5 s phase while he starts to move in slow-mo:
-// every read of the game dt / 1/dt that bypasses the redirects (pointer / wide
-// reads, threads outside his windows; our stubs' "other" path shows as its site)
-// is recorded with stacks, whether the thread was inside one of his dt windows
-// (w=) and whether a register pointed into his ped / components / anim context
-// (p=). Also his comp3 timestep readers / writers and who hands his anim
-// context its dt (X+0x190). Then the comp3 fix watch stays armed alone.
-constexpr double kLeakS = 1.5;
-int g_leak_stage = 0;
-double g_leak_t = 0.0;
-double g_leak_still = 0.0;
-
-void leak_tick(float speed, double step)
-{
-    State& st = g_state;
-    if (g_leak_stage == 0) {
-        if (!st.slow || speed > 0.05f) {
-            g_leak_still = 0.0;
-            return;
-        }
-        g_leak_still += step;
-        if (g_leak_still < 1.0)
-            return;
-        if (!resolve_player(g_player) || g_player.ped == 0) {
-            logf("quicksilver probe: player not resolved");
-            st.probe_done = true;
-            return;
-        }
-        st.tick_tid = GetCurrentThreadId();
-        g_phys_obj = resolve_phys(g_player.ped);
-        std::memset(g_phases, 0, sizeof(g_phases));
-        g_nphases = 2;
-        const std::uint64_t c3 = g_player.comp[3];
-        const std::uintptr_t b = st.image_base;
-        add_watch(g_phases[0], c3 ? c3 + 0x54 : 0, 1, 4, "comp3+54 his per-entity timestep (writers; the fix scales them)");
-        g_c3_phase = g_phases[0].n > 0 ? 0 : -1;
-        add_watch(g_phases[1], b + kGameTimesetRva, 3, 8, "game clock ms / frame (+0 / +4) reads");
-        add_watch(g_phases[1], b + kGameDtRva, 3, 4, "game dt (reads that bypass the redirects)");
-        add_watch(g_phases[1], b + kGameTimesetRva + 0x10, 3, 4, "game dt in ms (+0x10) reads");
-        add_watch(g_phases[1], b + kGameInvDtRva, 3, 4, "game 1/dt (reads that bypass the redirects)");
-        if (g_c3_addr.load() != 0)
-            c3_arm(g_c3_addr.load()); // re-arm so the fix's hits land in phase 0
-        float c3dt = 0.0f, gdt = 0.0f;
-        if (c3)
-            rd(c3 + 0x54, c3dt);
-        rd(b + kGameDtRva, gdt);
-        g_leak_stage = 1;
-        logf("quicksilver probe: dt leak probe ready (comp3 %llX timestep %.5f, game dt %.5f, anim X %llX): hold "
-             "forward until the log says DONE (about 2 s)",
-             static_cast<unsigned long long>(c3), static_cast<double>(c3dt), static_cast<double>(gdt),
-             static_cast<unsigned long long>(g_anim_x));
-        return;
-    }
-    if (g_leak_stage == 1) {
-        if (!st.slow || speed < 0.05f)
-            return;
-        if (g_veh == nullptr)
-            g_veh = AddVectoredExceptionHandler(1, &veh_handler);
-        g_leak_armed = true;
-        arm_phase(1);
-        g_leak_t = 0.0;
-        g_leak_stage = 2;
-        logf("quicksilver probe: capturing clock and dt reads for %.1f s - keep holding forward", kLeakS);
-        return;
-    }
-    if (g_leak_stage == 2) {
-        g_leak_t += step;
-        if (g_leak_t < kLeakS && st.slow)
-            return;
-        g_leak_armed = false;
-        c3_arm(g_c3_addr.load()); // back to the fix watch alone (or nothing)
-        g_leak_stage = 3;
-        st.probe_done = true;
-        write_report();
-        logf("quicksilver probe: DONE, report written - send vise.log and quicksilver_probe.txt");
-    }
-}
-
-// ---- probe 6 (5.2): time source search. While he speeds up from a standstill
-// in slow-mo, single frames run with one time source at x20 for everyone
-// (qs_timer_hook): the game clock, the other scaled timesets, then the stubbed
-// dt / 1/dt / timeset / copy-block reads (all of them, then halves of the sites
-// that ran, down to one). His commanded speed (comp32+0x620) three frames later
-// is compared with the pre-test slope: the source steps it by ~19 frames' gain.
-constexpr int kTsMaxTests = 120;
-constexpr std::uint32_t kTsExcluded[] = {0x00A1640Au}; // fills his motion dt copy (0x6BD1664): would stack on his x20
-struct TsTest {
-    int kind;
-    int nset;
-    int ran;
-    float excess;
-    float slope;
-    float cmd;
-    int verdict; // 1 step, 0 none, -1 unclear, -2 invalid (he stopped / in the air)
-    std::uint32_t frame;
-};
-TsTest g_ts_log[kTsMaxTests];
-int g_ts_ntests = 0;
-std::uint16_t g_ts_cand[kNumAllSites];
-int g_ts_ncand = 0;
-std::uint16_t g_ts_set[kNumAllSites];
-int g_ts_nset = 0;
-std::uint32_t g_ts_ran_all[kNumAllSites]; // test-frame reads per site in the all-sites test that stepped
-int g_ts_step = 0;  // 0 clock, 1 other timesets, 2 all sites, 3 bisection
-int g_ts_part = 0;  // bisection: 0 first half, 1 second half, 2 the whole set again
-int g_ts_confirm = 0;
-int g_ts_allneg = 0;
-int g_ts_redo = 0;
-int g_ts_stage = 0; // 0 waiting, 1 requested, 2 measuring, 3 done
-int g_ts_kind = 0;
-std::uint32_t g_ts_req = 0, g_ts_applied = 0, g_ts_quiet = 0, g_ts_frame0 = 0;
-float g_ts_cmd0 = 0.0f, g_ts_slope = 0.0f;
-bool g_ts_hint = false, g_ts_started = false;
-int g_tsv_clock = -1, g_ts_alt = -1; // verdicts of the clock / other timesets tests
-char g_ts_result[200] = "not finished";
-struct TsSample {
-    std::uint32_t frame;
-    float cmd;
-};
-TsSample g_ts_ring[64];
-int g_ts_nring = 0;
-
-float ts_cmd()
-{
-    float v[2]{};
-    if (g_state.comp32 == 0 || !rd(g_state.comp32 + 0x620, v[0]) || !rd(g_state.comp32 + 0x624, v[1]))
-        return 0.0f;
-    return std::sqrt(v[0] * v[0] + v[1] * v[1]);
-}
-
-const char* ts_kind_name(int k)
-{
-    return k == kTClock ? "game clock +19 frames" : k == kTAlt ? "other timesets x20" : k == kTSites ? "sites x20" : "?";
-}
-
-const char* ts_verdict_name(int v)
-{
-    return v == 1 ? "STEP" : v == 0 ? "none" : v == -1 ? "unclear" : v == -2 ? "invalid" : "-";
-}
-
-bool ts_excluded(std::uint32_t rva)
-{
-    for (const std::uint32_t x : kTsExcluded)
-        if (x == rva)
-            return true;
-    return false;
-}
-
-// the sites of the current step
-void ts_build_set()
-{
-    g_ts_nset = 0;
-    if (g_ts_step == 2) {
-        for (std::size_t i = 0; i < kNumAllSites; ++i)
-            if (g_dt_patch[i].active && !ts_excluded(dt_site(i).rva))
-                g_ts_set[g_ts_nset++] = static_cast<std::uint16_t>(i);
-        return;
-    }
-    int lo = 0, hi = g_ts_ncand;
-    if (g_ts_ncand > 1 && g_ts_part == 0)
-        hi = g_ts_ncand / 2;
-    else if (g_ts_ncand > 1 && g_ts_part == 1)
-        lo = g_ts_ncand / 2;
-    for (int k = lo; k < hi; ++k)
-        g_ts_set[g_ts_nset++] = g_ts_cand[k];
-}
-
-// the tested set's sites that ran in the test frame become the candidates (all of it if none counted)
-void ts_keep_ran()
-{
-    int n = 0;
-    for (int k = 0; k < g_ts_nset; ++k)
-        if (g_dt_count[kDtCntTest + g_ts_set[k]] != 0)
-            g_ts_cand[n++] = g_ts_set[k];
-    if (n == 0) {
-        for (int k = 0; k < g_ts_nset; ++k)
-            g_ts_cand[k] = g_ts_set[k];
-        n = g_ts_nset;
-    }
-    g_ts_ncand = n;
-}
-
-DWORD ts_fn(std::uint32_t rva)
-{
-    const RUNTIME_FUNCTION* f = lookup_fn(rva);
-    return f ? f->BeginAddress : 0;
-}
-
-void ts_write_report()
-{
-    char path[MAX_PATH]{};
-    GetModuleFileNameA(reinterpret_cast<HMODULE>(&__ImageBase), path, MAX_PATH);
-    char* slash = std::strrchr(path, '\\');
-    if (slash)
-        *slash = 0;
-    slash = std::strrchr(path, '\\');
-    if (slash)
-        *slash = 0;
-    strncat_s(path, MAX_PATH, "\\quicksilver_probe.txt", _TRUNCATE);
-    FILE* f = nullptr;
-    if (fopen_s(&f, path, "w") != 0 || f == nullptr) {
-        logf("quicksilver probe: cannot write %s", path);
-        return;
-    }
-    std::fprintf(f, "Quicksilver probe 5.2: time source search\nresult: %s\n", g_ts_result);
-    std::fprintf(f, "game clock test: %s, other timesets test: %s\n", ts_verdict_name(g_tsv_clock),
-                 ts_verdict_name(g_ts_alt));
-    std::fprintf(f, "stubs %d (%d pointer / wide, %d copy-block), timer hook %d, frames %u\n", g_dt_installed,
-                 g_dt_ptr_installed, g_dt_copy_installed, g_timer_patch.active ? 1 : 0, g_tframe.load());
-    std::fprintf(f, "\n== tests (step = his commanded speed 3 frames after the test frame minus the pre-test slope;\n"
-                    "   a full x20 frame of his ramp's time source steps it by ~19 x slope)\n");
-    for (int k = 0; k < g_ts_ntests && k < kTsMaxTests; ++k) {
-        const TsTest& t = g_ts_log[k];
-        std::fprintf(f, "%3d frame %7u %-22s sites %4d ran %4d step %+.4f slope %.4f cmd %.2f -> %s\n", k, t.frame,
-                     ts_kind_name(t.kind), t.nset, t.ran, static_cast<double>(t.excess), static_cast<double>(t.slope),
-                     static_cast<double>(t.cmd), ts_verdict_name(t.verdict));
-    }
-    std::fprintf(f, "\n== candidates (%d): rva which function test-frame reads\n", g_ts_ncand);
-    for (int k = 0; k < g_ts_ncand; ++k) {
-        const DtSite& s = dt_site(g_ts_cand[k]);
-        std::fprintf(f, "%07X %-9s fn %07lX reads %u\n", s.rva, dt_which_name(s), ts_fn(s.rva),
-                     g_ts_ran_all[g_ts_cand[k]]);
-    }
-    int nran = 0;
-    for (std::size_t i = 0; i < kNumAllSites; ++i)
-        nran += g_ts_ran_all[i] ? 1 : 0;
-    std::fprintf(f, "\n== sites read in the all-sites test frame that stepped (%d): rva which function reads\n", nran);
-    for (std::size_t i = 0; i < kNumAllSites; ++i)
-        if (g_ts_ran_all[i])
-            std::fprintf(f, "%07X %-9s fn %07lX reads %u\n", dt_site(i).rva, dt_which_name(dt_site(i)),
-                         ts_fn(dt_site(i).rva), g_ts_ran_all[i]);
-    std::fclose(f);
-}
-
-void ts_finish(const char* why)
-{
-    snprintf(g_ts_result, sizeof(g_ts_result), "%s", why);
-    g_ts_stage = 3;
-    g_state.probe_done = true;
-    ts_write_report();
-    logf("quicksilver probe: DONE (%s) - report written, send vise.log and quicksilver_probe.txt", why);
-}
-
-void ts_request(std::uint32_t frame, float cmd, float slope)
-{
-    g_ts_kind = g_ts_step == 0 ? kTClock : g_ts_step == 1 ? kTAlt : kTSites;
-    if (g_ts_kind == kTSites) {
-        ts_build_set();
-        std::memset(g_tmask, 0, sizeof(g_tmask));
-        for (int k = 0; k < g_ts_nset; ++k)
-            g_tmask[g_ts_set[k]] = 1;
-        std::memset(g_dt_count + kDtCntTest, 0, kNumAllSites * sizeof(std::uint32_t));
-    } else {
-        g_ts_nset = 0;
-    }
-    g_ts_cmd0 = cmd;
-    g_ts_frame0 = frame;
-    g_ts_slope = slope;
-    g_ts_req = frame;
-    g_ts_stage = 1;
-    g_treq.store(g_ts_kind, std::memory_order_release);
-}
-
-// v: 1 step, 0 none, -1 unclear
-void ts_advance(int v)
-{
-    if (v < 0) {
-        if (++g_ts_redo <= 2)
-            return; // the same test again
-        v = 0;
-    }
-    g_ts_redo = 0;
-    if (g_ts_step == 0) {
-        g_tsv_clock = v;
-        g_ts_step = 1;
-        return;
-    }
-    if (g_ts_step == 1) {
-        g_ts_alt = v;
-        g_ts_step = 2;
-        return;
-    }
-    if (g_ts_step == 2) {
-        if (v == 1) {
-            for (std::size_t i = 0; i < kNumAllSites; ++i)
-                g_ts_ran_all[i] = g_dt_count[kDtCntTest + i];
-            ts_keep_ran();
-            g_ts_step = 3;
-            g_ts_part = 0;
-            g_ts_confirm = 0;
-            logf("quicksilver probe: the stubbed reads step his ramp: %d sites ran in the test frame, narrowing down",
-                 g_ts_ncand);
-            return;
-        }
-        if (++g_ts_allneg >= 2)
-            ts_finish(g_tsv_clock == 1 ? "the game clock (ms) steps his ramp, no stubbed read does"
-                      : g_ts_alt == 1 ? "another scaled timeset steps his ramp, no stubbed read does"
-                                      : "no tested time source steps his ramp");
-        return;
-    }
-    if (g_ts_ncand == 1) {
-        if (v == 1) {
-            if (++g_ts_confirm >= 2) {
-                const DtSite& s = dt_site(g_ts_cand[0]);
-                char buf[160];
-                snprintf(buf, sizeof(buf), "found: site %07X (%s) in fn %07lX", s.rva, dt_which_name(s), ts_fn(s.rva));
-                ts_finish(buf);
-            }
-        } else {
-            ts_finish("the last site lost its effect on retest (noise, or several sites together)");
-        }
-        return;
-    }
-    if (g_ts_part == 0) {
-        if (v == 1) {
-            ts_keep_ran();
-            g_ts_part = 0;
-        } else {
-            g_ts_part = 1;
-        }
-        return;
-    }
-    if (g_ts_part == 1) {
-        if (v == 1) {
-            ts_keep_ran();
-            g_ts_part = 0;
-        } else {
-            g_ts_part = 2;
-        }
-        return;
-    }
-    ts_finish(v == 1 ? "the step needs sites from both halves of the last set (several sources)"
-                     : "the last set lost its effect on retest (noise)");
-}
-
-void ts_tick()
-{
-    if (g_ts_stage == 3)
-        return;
-    if (!g_timer_patch.active || g_tflags == nullptr || g_dt_count == nullptr) {
-        logf("quicksilver probe: the time source search needs the timer hook and the dt stubs (not installed)");
-        g_state.probe_done = true;
-        return;
-    }
-    if (!g_state.slow)
-        return;
-    const std::uint32_t frame = g_tframe.load(std::memory_order_acquire);
-    const float cmd = ts_cmd();
-    if (g_ts_nring == 0 || g_ts_ring[(g_ts_nring - 1) & 63].frame != frame) {
-        g_ts_ring[g_ts_nring & 63] = {frame, cmd};
-        ++g_ts_nring;
-    }
-    if (!g_ts_started) {
-        g_ts_started = true;
-        g_ts_quiet = frame;
-        logf("quicksilver probe: time source search ready - from a standstill hold forward; when he is at full speed "
-             "release, stand still a moment and hold forward again; repeat until the log says DONE");
-    }
-    if (g_ts_stage == 1) {
-        const std::uint32_t ap = g_tapplied.load(std::memory_order_acquire);
-        if (ap > g_ts_req && g_tapplied_kind.load(std::memory_order_relaxed) == g_ts_kind) {
-            g_ts_applied = ap;
-            g_ts_stage = 2;
-        } else if (frame > g_ts_req + 60) { // the hook did not run it (paused): drop it
-            g_treq.store(0);
-            g_ts_stage = 0;
-            g_ts_quiet = frame;
-        }
-        return;
-    }
-    if (g_ts_stage == 2) {
-        if (frame < g_ts_applied + 3)
-            return;
-        int ran = 0;
-        if (g_ts_kind == kTSites)
-            for (int k = 0; k < g_ts_nset; ++k)
-                ran += g_dt_count[kDtCntTest + g_ts_set[k]] != 0 ? 1 : 0;
-        const float excess = cmd - g_ts_cmd0 - g_ts_slope * static_cast<float>(frame - g_ts_frame0);
-        int v;
-        if (cmd < 0.1f || g_state.air)
-            v = -2;
-        else if (excess >= (std::max)(0.05f, 6.0f * g_ts_slope))
-            v = 1;
-        else if (excess <= (std::max)(0.025f, 2.5f * g_ts_slope))
-            v = 0;
-        else
-            v = -1;
-        if (g_ts_ntests < kTsMaxTests)
-            g_ts_log[g_ts_ntests] = {g_ts_kind, g_ts_nset, ran, excess, g_ts_slope, cmd, v, g_ts_applied};
-        ++g_ts_ntests;
-        logf("quicksilver probe: test %d %s: %d sites (%d ran) step %+.3f m/s (slope %.4f/frame, cmd %.2f) -> %s",
-             g_ts_ntests, ts_kind_name(g_ts_kind), g_ts_nset, ran, static_cast<double>(excess),
-             static_cast<double>(g_ts_slope), static_cast<double>(cmd), ts_verdict_name(v));
-        g_ts_stage = 0;
-        g_ts_quiet = frame;
-        if (v != -2)
-            ts_advance(v);
-        if (g_ts_stage != 3 && g_ts_ntests >= kTsMaxTests)
-            ts_finish("test limit reached");
-        return;
-    }
-    // waiting: he must be speeding up, with 5 quiet frames since the last test
-    if (cmd > 3.4f) {
-        if (!g_ts_hint) {
-            g_ts_hint = true;
-            logf("quicksilver probe: at speed - release forward, stand still a moment, then hold forward again");
-        }
-        return;
-    }
-    if (cmd < 0.1f)
-        g_ts_hint = false;
-    if (cmd < 0.15f || g_state.air || frame < g_ts_quiet + 5)
-        return;
-    const TsSample* old = nullptr; // earliest sample 4..8 frames back, after the last test
-    for (int k = (std::max)(0, g_ts_nring - 64); k < g_ts_nring; ++k) {
-        const TsSample& s = g_ts_ring[k & 63];
-        if (s.frame >= g_ts_quiet && s.frame + 8 >= frame && s.frame + 4 <= frame) {
-            old = &s;
-            break;
-        }
-    }
-    if (old == nullptr || old->cmd < 0.1f)
-        return;
-    const float slope = (cmd - old->cmd) / static_cast<float>(frame - old->frame);
-    if (slope < 0.005f)
-        return;
-    ts_request(frame, cmd, slope);
-}
-
-void probe_tick(float speed, double real_dt)
-{
-    if (g_state.probe_done || !g_cfg_probe)
-        return;
-    if (g_cfg_probe == 6) {
-        ts_tick();
-        return;
-    }
-    if (g_cfg_probe == 5) {
-        leak_tick(speed, real_dt);
-        return;
-    }
-    if (g_cfg_probe == 4) {
-        bb_hunt_tick(speed, real_dt);
-        return;
-    }
-    if (g_cfg_probe == 3) {
-        ramp_hunt_tick(speed, real_dt);
-        return;
-    }
-    if (g_cfg_probe == 2) {
-        ramp_probe_tick(speed);
-        return;
-    }
-    if (g_state.probe_stage == 0) {
-        if (!g_state.slow || speed < 0.8f || (g_cfg_ab && g_state.slow_time < kAbEnd + 1.0)) {
-            g_state.moving_ticks = 0;
-            return;
-        }
-        if (++g_state.moving_ticks < 15)
-            return;
-        if (!resolve_player(g_player) || g_player.ped == 0) {
-            logf("quicksilver probe: player not resolved");
-            g_state.probe_done = true;
-            return;
-        }
-        g_state.tick_tid = GetCurrentThreadId();
-        g_phys_obj = resolve_phys(g_player.ped);
-        g_elapsed_total = 0.0;
-        g_fsm_capture.store(true);
-        const std::size_t fbytes = kMaxFloats * sizeof(float);
-        g_snap_prev = static_cast<float*>(VirtualAlloc(nullptr, fbytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-        g_snap_cur = static_cast<float*>(VirtualAlloc(nullptr, fbytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-        g_stats = static_cast<SlotStat*>(
-            VirtualAlloc(nullptr, kMaxFloats * sizeof(SlotStat), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-        if (g_snap_prev && g_snap_cur && g_stats) {
-            build_graph();
-            snapshot(g_snap_cur);
-            g_snaps = 1;
-        } else {
-            g_nblocks = 0;
-        }
-        logf("quicksilver probe: start (ped %llX, comp2C %llX, graph %d blocks %zu floats) - keep moving",
-             static_cast<unsigned long long>(g_player.ped), static_cast<unsigned long long>(g_player.comp[0x2C]),
-             g_nblocks, g_nfloats);
-        g_state.probe_stage = 1;
-        return;
-    }
-    if (g_state.probe_stage == 1) {
-        if (g_nblocks > 0 && g_snaps < kScanSnapshots) {
-            float* t = g_snap_prev;
-            g_snap_prev = g_snap_cur;
-            g_snap_cur = t;
-            snapshot(g_snap_cur);
-            accumulate(real_dt * kSlowScale);
-            if (++g_snaps < kScanSnapshots)
-                return;
-        }
-        if (g_nblocks > 0)
-            collect_candidates();
-        build_phases();
-        logf("quicksilver probe: %d candidates (+dt %d, -dt %d, real %d, rate %d, vel %d, pos %d), %d watch phases",
-             g_ncands, g_class_count[0], g_class_count[1], g_class_count[2], g_class_count[3], g_class_count[4],
-             g_class_count[5], g_nphases);
-        // make sure our handler is first in the chain before any trap can fire
-        if (g_veh)
-            RemoveVectoredExceptionHandler(g_veh);
-        g_veh = AddVectoredExceptionHandler(1, &veh_handler);
-        g_state.probe_phase = 0;
-        g_state.probe_tick = 0;
-        g_state.probe_stage = 2;
-        if (!arm_phase(0))
-            finish_probe();
-        return;
-    }
-    if (g_state.probe_stage == 2) {
-        if (++g_state.probe_tick < g_phases[g_state.probe_phase].ticks)
-            return;
-        g_state.probe_tick = 0;
-        if (++g_state.probe_phase < g_nphases && arm_phase(g_state.probe_phase))
-            return;
-        finish_probe();
-    }
-}
-
-// ------------------------------------------------------------- config
-
 // bin\quicksilver.ini, section [quicksilver]: fsm, sites, anim, phys, ab, probe (1/0; sites off by default).
 void read_config()
 {
@@ -7121,7 +4433,6 @@ void read_config()
     strncat_s(path, MAX_PATH, "\\quicksilver.ini", _TRUNCATE);
     g_cfg_fsm = GetPrivateProfileIntA("quicksilver", "fsm", 1, path) != 0;
     g_cfg_sites = GetPrivateProfileIntA("quicksilver", "sites", 0, path) != 0;
-    g_cfg_probe = static_cast<int>(GetPrivateProfileIntA("quicksilver", "probe", 0, path));
     g_cfg_clock = GetPrivateProfileIntA("quicksilver", "clock", 0, path) != 0;
     g_cfg_msdt = GetPrivateProfileIntA("quicksilver", "msdt", 1, path) != 0;
     g_cfg_runonly = GetPrivateProfileIntA("quicksilver", "runonly", 1, path) != 0;
@@ -7135,7 +4446,6 @@ void read_config()
     g_cfg_group = static_cast<int>(GetPrivateProfileIntA("quicksilver", "group", 2, path));
     g_cfg_entity = GetPrivateProfileIntA("quicksilver", "entity", 1, path) != 0;
     g_cfg_anim = GetPrivateProfileIntA("quicksilver", "anim", 1, path) != 0;
-    g_cfg_ab = GetPrivateProfileIntA("quicksilver", "ab", 0, path) != 0;
     g_cfg_phys = GetPrivateProfileIntA("quicksilver", "phys", 1, path) != 0;
     g_cfg_contact = GetPrivateProfileIntA("quicksilver", "contact", 1, path) != 0;
     g_cfg_motion = GetPrivateProfileIntA("quicksilver", "motion", 1, path) != 0;
@@ -7156,98 +4466,17 @@ void read_config()
     g_cfg_melee = GetPrivateProfileIntA("quicksilver", "melee", 1, path) != 0;
     g_cfg_log = GetPrivateProfileIntA("quicksilver", "log", 0, path) != 0;
     logf("quicksilver: config fsm %d sites %d anim %d phys %d motion %d dtwin %d group %d entity %d contact %d rot %d "
-         "ab %d probe %d ctx %d copysites %d clock %d msdt %d runonly %d groundfix %d stick %d "
+         "ctx %d copysites %d clock %d msdt %d runonly %d groundfix %d stick %d "
          "mass %d massmul %d fx %d hud %d knock %d smash %d melee %d log %d",
          g_cfg_fsm ? 1 : 0, g_cfg_sites ? 1 : 0, g_cfg_anim ? 1 : 0, g_cfg_phys ? 1 : 0, g_cfg_motion ? 1 : 0,
-         g_cfg_dtwin ? 1 : 0, g_cfg_group, g_cfg_entity ? 1 : 0, g_cfg_contact ? 1 : 0, g_cfg_rot, g_cfg_ab ? 1 : 0,
-         g_cfg_probe, g_cfg_ctx ? 1 : 0, g_cfg_copysites ? 1 : 0, g_cfg_clock ? 1 : 0, g_cfg_msdt ? 1 : 0,
+         g_cfg_dtwin ? 1 : 0, g_cfg_group, g_cfg_entity ? 1 : 0, g_cfg_contact ? 1 : 0, g_cfg_rot,
+         g_cfg_ctx ? 1 : 0, g_cfg_copysites ? 1 : 0, g_cfg_clock ? 1 : 0, g_cfg_msdt ? 1 : 0,
          g_cfg_runonly ? 1 : 0, g_cfg_groundfix ? 1 : 0, g_cfg_stick ? 1 : 0,
          g_cfg_mass ? 1 : 0, g_cfg_massmul, g_cfg_fx ? 1 : 0, g_cfg_hud ? 1 : 0, g_cfg_knock ? 1 : 0,
          g_cfg_smash ? 1 : 0, g_cfg_melee ? 1 : 0, g_cfg_log ? 1 : 0);
 }
 
 // ------------------------------------------------------------- tick
-
-void diagnostic(float speed)
-{
-    const auto ped = player_ped();
-    if (ped.valid()) {
-        const vise::Vec3 pos = vise::game::Entity(g_state.inv, ped).coords(true);
-        if (g_state.have_probe && (g_state.time - g_state.pt) > 0.2) {
-            const float dx = pos.x - g_state.px;
-            const float dy = pos.y - g_state.py;
-            g_state.real = std::sqrt(dx * dx + dy * dy) / static_cast<float>(g_state.time - g_state.pt);
-        }
-        g_state.px = pos.x;
-        g_state.py = pos.y;
-        g_state.pt = g_state.time;
-        g_state.have_probe = true;
-    }
-    float gdt = 0.0f, xdt = 0.0f;
-    rd(g_state.image_base + kGameDtRva, gdt);
-    if (g_anim_x != 0)
-        rd(g_anim_x + 0x1C0, xdt);
-    float mbr_des = 0.0f, ms_val = 0.0f, ms_des = 0.0f, cmd = 0.0f;
-    std::int32_t ms_unit = -1, ms_gait = -1;
-    if (ped.valid())
-        mbr_des = g_state.inv.call<float>(vise::natives::TASK::GET_PED_DESIRED_MOVE_BLEND_RATIO, ped);
-    if (g_state.comp2c != 0) {
-        rd(g_state.comp2c + 0x1490, ms_val);
-        rd(g_state.comp2c + 0x1498, ms_unit);
-        rd(g_state.comp2c + 0x149C, ms_gait);
-        rd(g_state.comp2c + 0x1540, ms_des);
-    }
-    float live_mass = 0.0f;
-    if (g_mass_on && g_mass_col != 0)
-        rd(g_mass_col + 0x28, live_mass);
-    if (g_state.comp32 != 0) {
-        float v[3]{};
-        if (rd(g_state.comp32 + 0x620, v[0]) && rd(g_state.comp32 + 0x624, v[1]) && rd(g_state.comp32 + 0x628, v[2]))
-            cmd = std::sqrt(v[0] * v[0] + v[1] * v[1]);
-    }
-    float c3v = 0.0f;
-    const std::uint64_t c3a = g_c3_addr.load(std::memory_order_relaxed);
-    if (c3a != 0)
-        rd(c3a, c3v);
-    std::uint64_t clk_reads = 0;
-    if (g_dt_count != nullptr)
-        for (std::size_t i = kFirstClock; i < kNumAllSites; ++i) // 5.4: the ms sites
-            clk_reads += g_dt_count[i] + g_dt_count[kDtCntFsm + i] + g_dt_count[kDtCntGrp + i] +
-                         g_dt_count[kDtCntEnt + i] + g_dt_count[kDtCntAnim + i] + g_dt_count[kDtCntCtx + i];
-    logf("quicksilver diag: comp3 dt %.1fx (%llX, scaled %u, other %u, last raw %.5f) | anim phase windows %u",
-         gdt > 0.0f ? static_cast<double>(c3v / gdt) : 0.0, static_cast<unsigned long long>(c3a),
-         g_c3_scaled.load(), g_c3_skipped.load(), static_cast<double>(g_c3_last_raw),
-         g_shared ? g_shared->win5_open : 0u);
-    logf("quicksilver diag: speed %.2f | REAL %.2f m/s | phys %s anim %s%s%s | anim dt %.1fx | collider steps %llu | "
-         "MBR desired %.2f | move speed %.3f (unit %d gait %d) desired %.3f | cmd %.2f m/s | mass %.0f kg | "
-         "his time x%.1f (clock +%.2f s) | clock / ms->s reads %llu | fx starts %llu ids %d/%d/%d/%d | knocked %llu "
-         "refused %llu | smashed %llu | melee launched %llu lost %llu free %llu vehicles %llu objects %llu",
-         static_cast<double>(speed), static_cast<double>(g_state.real), g_state.phys_on ? "on " : "off",
-         g_state.anim_on ? "on " : "off", g_state.air ? " AIR" : "", g_state.phys_blocked ? " BLOCKED" : "",
-         gdt > 0.0f ? static_cast<double>(xdt / gdt) : 0.0,
-         static_cast<unsigned long long>(g_phys_hits.load(std::memory_order_relaxed)), static_cast<double>(mbr_des),
-         static_cast<double>(ms_val), ms_unit, ms_gait, static_cast<double>(ms_des), static_cast<double>(cmd),
-         static_cast<double>(live_mass),
-         g_shared ? static_cast<double>(g_shared->ms_scale) : 0.0,
-         static_cast<double>(g_clk_seen.load(std::memory_order_relaxed)) * 0.001,
-         static_cast<unsigned long long>(clk_reads), static_cast<unsigned long long>(g_fx_bursts), g_fx_id[0],
-         g_fx_id[1], g_fx_id[2], g_fx_id[3], static_cast<unsigned long long>(g_knock_n),
-         static_cast<unsigned long long>(g_knock_refused), static_cast<unsigned long long>(g_smash_n),
-         static_cast<unsigned long long>(g_hit_n), static_cast<unsigned long long>(g_hit_lost),
-         static_cast<unsigned long long>(g_hit_free), static_cast<unsigned long long>(g_hit_veh),
-         static_cast<unsigned long long>(g_hit_obj));
-}
-
-// ---- per-window measurements: real ground speed, leg step rate, turn rate
-
-float wrap180(float a)
-{
-    while (a > 180.0f)
-        a -= 360.0f;
-    while (a < -180.0f)
-        a += 360.0f;
-    return a;
-}
 
 void update_flags(vise::NativeHandle ped)
 {
@@ -7296,168 +4525,6 @@ bool foot_read(vise::NativeHandle ped, int k, vise::Vec3& l, vise::Vec3& r)
     return std::isfinite(d) && d > 0.02f && d < 3.0f;
 }
 
-bool foot_coords(vise::NativeHandle ped, vise::Vec3& l, vise::Vec3& r)
-{
-    if (g_foot_src >= 0)
-        return foot_read(ped, g_foot_src, l, r);
-    if (g_foot_src == -2 || ++g_foot_tries > 200)
-        return false;
-    // the feet are together sometimes: keep trying every source for a while
-    for (int k = 0; k < static_cast<int>(sizeof(kFootSrc) / sizeof(kFootSrc[0])); ++k) {
-        if (foot_read(ped, k, l, r)) {
-            g_foot_src = k;
-            logf("quicksilver: foot bones from source %d (%s)", k,
-                 kFootSrc[k].kind == 0 ? kFootSrc[k].l : (k == 2 ? "ids 45454/33646" : "ids 14201/52301"));
-            return true;
-        }
-    }
-    if (g_foot_tries == 200) {
-        g_foot_src = -2;
-        const vise::Vec3 c = vise::game::Entity(g_state.inv, ped).coords(true);
-        const vise::Vec3 l2 =
-            g_state.inv.call<vise::Vec3>(vise::natives::PED::GET_PED_BONE_COORDS, ped, std::int32_t{45454}, 0.0f, 0.0f, 0.0f);
-        logf("quicksilver: no foot bone source works (ped %.2f %.2f %.2f, id 45454 -> %.2f %.2f %.2f)",
-             static_cast<double>(c.x), static_cast<double>(c.y), static_cast<double>(c.z), static_cast<double>(l2.x),
-             static_cast<double>(l2.y), static_cast<double>(l2.z));
-    }
-    return false;
-}
-
-void window_report(int w)
-{
-    if (g_state.win_t < 0.5 || g_state.win_n == 0)
-        return;
-    const double t = g_state.win_t;
-    const char* cfg = "phys+anim";
-    if (g_cfg_ab && w == 1)
-        cfg = "phys only";
-    logf("quicksilver window %d [%s]: REAL %.2f m/s, game speed %.2f, legs %.2f steps/s%s, turn %.0f deg/s, "
-         "air %d%%, collider steps %llu, gravity steps %llu, contact steps %llu (solver pushed %llu, max %.2f m/s), "
-         "turn cmd %.0f deg/s, air vz drop %.3f m/s per step (%d), dt windows motion %u (%u stale) task trees %u "
-         "group %u entity %u, dt reads redirected motion %llu task trees %llu group %llu entity %llu, his context %llu, "
-         "max cmd speed %.2f m/s (asked %.2f, held %u), ground fix: speed-ups cut %llu (max %.2f m/s), push-ups scaled %llu (max %.2f m/s)",
-         w, cfg, static_cast<double>(g_state.win_dist) / t, static_cast<double>(g_state.win_speed) / g_state.win_n,
-         static_cast<double>(g_state.win_flips) / t, g_state.legs_ok ? "" : " (no foot data)",
-         static_cast<double>(g_state.win_turn) / t, 100 * g_state.win_air / g_state.win_n,
-         static_cast<unsigned long long>(g_phys_hits.load() - g_state.win_hits0),
-         static_cast<unsigned long long>(g_phys_grav.load() - g_state.win_grav0),
-         static_cast<unsigned long long>(g_contact_steps.load() - g_state.win_cs0),
-         static_cast<unsigned long long>(g_contact_touch.load() - g_state.win_ct0),
-         static_cast<double>(g_contact_maxdv), static_cast<double>(g_state.win_cmdturn) * 57.29578 / g_state.win_n,
-         g_air_n ? static_cast<double>(g_air_dvz) / g_air_n : 0.0, g_air_n,
-         g_shared ? g_shared->win_open - g_state.win_wo0 : 0u, g_shared ? g_shared->win_stale - g_state.win_ws0 : 0u,
-         g_shared ? g_shared->win2_open - g_state.win_fo0 : 0u, g_shared ? g_shared->win3_open - g_state.win_go0 : 0u,
-         g_shared ? g_shared->win4_open - g_state.win_eo0 : 0u,
-         static_cast<unsigned long long>(dtwin_reads(0) - g_state.win_dtr0),
-         static_cast<unsigned long long>(dtwin_reads(1) - g_state.win_dtr1),
-         static_cast<unsigned long long>(dtwin_reads(2) - g_state.win_dtr2),
-         static_cast<unsigned long long>(dtwin_reads(3) - g_state.win_dtr3),
-         static_cast<unsigned long long>(dtwin_reads(5)), static_cast<double>(g_cmd_hmax),
-         static_cast<double>(g_req_hmax), g_shared ? g_shared->hcap_hits - g_state.win_hc0 : 0u,
-         static_cast<unsigned long long>(g_gfix_h.load() - g_state.win_gh0), static_cast<double>(g_gfix_hmax),
-         static_cast<unsigned long long>(g_gfix_v.load() - g_state.win_gv0), static_cast<double>(g_gfix_vmax));
-    logf("quicksilver window %d ground stick: published %u, used %u, lift held %u, pulled down %u (max cut %.2f m/s), "
-         "skipped busy %u / high %u / no ground %u / ledge %u, stand %.2f m, pos gap %.3f m, probe %s",
-         w, g_stick_pub, g_stick_used.load(), g_stick_held.load(), g_stick_pull.load(),
-         static_cast<double>(g_stick_maxcut), g_stick_busy, g_stick_high, g_stick_nog, g_stick_ledge,
-         static_cast<double>(g_stand), static_cast<double>(g_stick_gap), g_ray_mode == 0 ? "shape test" : "ground z");
-}
-
-void reset_window()
-{
-    g_state.win_t = 0.0;
-    g_state.win_dist = 0.0f;
-    g_state.win_speed = 0.0f;
-    g_state.win_n = 0;
-    g_state.win_flips = 0;
-    g_state.win_turn = 0.0f;
-    g_state.win_air = 0;
-    g_state.win_hits0 = g_phys_hits.load();
-    g_state.win_grav0 = g_phys_grav.load();
-    g_state.win_cs0 = g_contact_steps.load();
-    g_state.win_ct0 = g_contact_touch.load();
-    g_state.win_dtr0 = dtwin_reads(0);
-    g_state.win_dtr1 = dtwin_reads(1);
-    g_state.win_fo0 = g_shared ? g_shared->win2_open : 0u;
-    g_state.win_go0 = g_shared ? g_shared->win3_open : 0u;
-    g_state.win_eo0 = g_shared ? g_shared->win4_open : 0u;
-    g_state.win_dtr2 = dtwin_reads(2);
-    g_state.win_dtr3 = dtwin_reads(3);
-    g_state.win_wo0 = g_shared ? g_shared->win_open : 0u;
-    g_state.win_ws0 = g_shared ? g_shared->win_stale : 0u;
-    g_contact_maxdv = 0.0f;
-    g_state.win_gh0 = g_gfix_h.load();
-    g_state.win_gv0 = g_gfix_v.load();
-    g_gfix_hmax = 0.0f;
-    g_gfix_vmax = 0.0f;
-    g_cmd_hmax = 0.0f;
-    g_req_hmax = 0.0f;
-    g_state.win_hc0 = g_shared ? g_shared->hcap_hits : 0u;
-    g_stick_pub = g_stick_busy = g_stick_high = g_stick_nog = g_stick_ledge = 0;
-    g_stick_used = 0;
-    g_stick_held = 0;
-    g_stick_pull = 0;
-    g_stick_maxcut = 0.0f;
-    g_stick_gap = 0.0f;
-    g_state.win_cmdturn = 0.0f;
-    g_air_dvz = 0.0f;
-    g_air_n = 0;
-}
-
-void measure(vise::NativeHandle ped, float speed, double step)
-{
-    auto& inv = g_state.inv;
-    const int w = static_cast<int>(g_state.slow_time / kAbWindow);
-    if (w != g_state.win) {
-        if (g_state.win >= 0)
-            window_report(g_state.win);
-        g_state.win = w;
-        reset_window();
-    }
-    const vise::Vec3 pos = vise::game::Entity(inv, ped).coords(true);
-    const float heading = inv.call<float>(vise::natives::ENTITY::GET_ENTITY_HEADING, ped);
-    if (g_state.have_last) {
-        const float dx = pos.x - g_state.lx;
-        const float dy = pos.y - g_state.ly;
-        const float d = std::sqrt(dx * dx + dy * dy);
-        if (std::isfinite(d) && d < 50.0f)
-            g_state.win_dist += d;
-        const float dh = std::fabs(wrap180(heading - g_state.lheading));
-        if (std::isfinite(dh))
-            g_state.win_turn += dh;
-    }
-    g_state.lx = pos.x;
-    g_state.ly = pos.y;
-    g_state.lheading = heading;
-    g_state.have_last = true;
-    g_state.win_t += step;
-    g_state.win_speed += speed;
-    ++g_state.win_n;
-    if (g_state.air)
-        ++g_state.win_air;
-    float wz = 0.0f;
-    if (g_state.comp32 != 0 && rd(g_state.comp32 + 0x638, wz) && std::isfinite(wz))
-        g_state.win_cmdturn += std::fabs(wz);
-
-    vise::Vec3 l{}, r{};
-    if (foot_coords(ped, l, r)) {
-        g_state.legs_ok = true;
-        const vise::Vec3 fwd = inv.call<vise::Vec3>(vise::natives::ENTITY::GET_ENTITY_FORWARD_VECTOR, ped);
-        const float sep = (l.x - r.x) * fwd.x + (l.y - r.y) * fwd.y;
-        const int sign = sep > 0.05f ? 1 : (sep < -0.05f ? -1 : 0);
-        if (sign != 0) {
-            if (g_state.leg_sign != 0 && sign != g_state.leg_sign)
-                ++g_state.win_flips;
-            g_state.leg_sign = sign;
-        }
-    }
-}
-
-// ------------------------------------------------------------- pad
-//
-// The chord is read from XInput directly (A held + D-pad Left pressed): the
-// game's control actions for the D-pad are not known. Prefers the VISE proxy's
-// unmasked reader so vise-menu masking never hides the buttons.
 struct RawPadState {
     DWORD packet;
     WORD buttons;
@@ -7465,9 +4532,10 @@ struct RawPadState {
     SHORT lx, ly, rx, ry;
 };
 using PadGetStateFn = DWORD(WINAPI*)(DWORD, RawPadState*);
+
 constexpr WORD kPadDpadLeft = 0x0004;
 constexpr WORD kPadDpadRight = 0x0008;
-constexpr WORD kPadDpadDown = 0x0002; // 6.16: speed back to 1x
+constexpr WORD kPadDpadDown = 0x0002;
 constexpr WORD kPadA = 0x1000;
 constexpr WORD kPadX = 0x4000; // jump
 PadGetStateFn g_pad_get = nullptr;
@@ -8027,16 +5095,8 @@ void VISE_CALL on_tick(void* /*user*/, double dt_seconds)
             g_state.cooldown = kChordLock;
             clear_time_scale_lock();
             set_time_scale(g_state.slow ? kSlowScale : 1.0f);
-            g_state.diag_timer = 1.0;
-            if (!g_state.slow && g_state.win >= 0)
-                window_report(g_state.win);
             if (!g_state.slow)
                 dtwin_top();
-            g_state.slow_time = 0.0;
-            g_state.ab_phase = -1;
-            g_state.win = -1;
-            g_state.have_last = false;
-            g_state.leg_sign = 0;
             logf("quicksilver: slow world %s at %.2fx", g_state.slow ? "ON" : "OFF",
                  static_cast<double>(kSlowScale));
         }
@@ -8061,16 +5121,6 @@ void VISE_CALL on_tick(void* /*user*/, double dt_seconds)
         speed = g_state.inv.call<float>(vise::natives::ENTITY::GET_ENTITY_SPEED, ped);
 
     if (g_state.slow) {
-        g_state.slow_time += step;
-        // A/B, 5 s each: phys+anim, phys only; then phys+anim for good
-        const int ph = (g_cfg_ab && g_state.slow_time < kAbEnd) ? static_cast<int>(g_state.slow_time / kAbWindow) : -1;
-        if (ph != g_state.ab_phase) {
-            g_state.ab_phase = ph;
-            if (ph >= 0)
-                logf("quicksilver A/B: window %d - physics fix ON, anim fix %s", ph, ph == 0 ? "ON" : "OFF");
-            else if (g_cfg_ab)
-                logf("quicksilver A/B: done - physics + anim fix ON");
-        }
         if (ped.valid()) {
             update_flags(ped);
             if (g_cfg_runonly) {
@@ -8107,9 +5157,6 @@ void VISE_CALL on_tick(void* /*user*/, double dt_seconds)
         stick_tick(ped);
     if (g_cfg_hud)
         hud_tick(ped);
-    if (g_state.slow && ped.valid())
-        measure(ped, speed, step);
-    probe_tick(speed, step);
 
     if (!g_state.slow)
         return;
@@ -8125,11 +5172,6 @@ void VISE_CALL on_tick(void* /*user*/, double dt_seconds)
     }
     set_time_scale(kSlowScale);
 
-    g_state.diag_timer -= step;
-    if (g_state.diag_timer <= 0.0) {
-        g_state.diag_timer = 1.0;
-        diagnostic(speed);
-    }
 }
 
 } // namespace
@@ -8159,13 +5201,11 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(&__ImageBase);
         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(reinterpret_cast<const std::uint8_t*>(dos) +
                                                                      dos->e_lfanew);
-        g_mod_lo = reinterpret_cast<std::uint64_t>(dos);
-        g_mod_hi = g_mod_lo + nt->OptionalHeader.SizeOfImage;
     }
     g_state.inv.bind(api);
 
-    if (!init_pdata())
-        api.log(VISE_LOG_INFO, "Quicksilver: game .pdata not found, stacks will be one frame");
+    if (!init_image_size())
+        api.log(VISE_LOG_INFO, "Quicksilver: game image headers not found");
 
     clear_time_scale_lock();
     set_time_scale(1.0f);
@@ -8203,9 +5243,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     g_state.tick = handle;
     hud_start();
 
-    logf("Quicksilver 6.18: loaded (image %llX size %llX, pdata %zu)",
-         static_cast<unsigned long long>(base), static_cast<unsigned long long>(g_state.image_size),
-         g_pdata_count);
+    logf("Quicksilver 6.18: loaded (image %llX size %llX)",
+         static_cast<unsigned long long>(base), static_cast<unsigned long long>(g_state.image_size));
     return VISE_OK;
 }
 
@@ -8219,14 +5258,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     mass_off(); // put Jason's mass back before anything is unloaded
     fx_stop_all();
     fx_patch_shutdown(); // ent_core's keyframes back as they were
-    if (g_state.probe_stage == 2)
-        disarm();
-    g_c3_addr.store(0);
-    g_leak_armed = false;
-    if (g_dr_gen.load() >= 0 && g_veh != nullptr)
-        disarm();
-    free_scan_buffers();
-    g_fsm_capture.store(false);
+    c3_arm(0);
     update_jason_time(false);
     restore_patch(g_motion_patch);
     restore_patch(g_dtwin_exit);

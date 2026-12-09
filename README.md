@@ -152,7 +152,7 @@ back to real time piece by piece:
 - **His animation and collider.** His anim dt (`0x4EDEBB3`) and his collider
   physics dt are multiplied by 20, with the ground fix and ground stick that
   keep his long steps from launching him.
-- **His clock.** Probe 6 showed his locomotion ramp is driven by the game clock
+- **His clock.** His locomotion ramp is driven by the game clock
   in ms, not by a dt read. 5.4 makes the clock-delta to seconds constants in his
   own functions (`mssites.inc`, 10 sites) read the constant times his time
   scale while his object is in the compared register; elapsed game ms then
@@ -261,8 +261,6 @@ group=2      his ped group window
 entity=1     his entity windows
 contact=1    his collider contact steps
 rot=-1       his turn rate (auto)
-ab=0         A/B windows (physics / anim) for testing
-probe=0      0 off, 6 = time source search (5.2)
 ctx=1        his-context check on the dt stubs
 ptrsites=1   pointer / wide reads of the timeset (5.0)
 copysites=1  the timer copy block dt / 1/dt / seconds
@@ -284,10 +282,7 @@ log=0        write vise.log (0 = off, no log overhead)
 ```
 
 There is no ini by default, so all of the above is what runs; create the file to
-change a value. `log=0` keeps the log empty until you set it to 1. `probe=6` reruns the time-source search: hold forward from a
-standstill, release at full speed, stand still and hold forward again until the
-log says `DONE`. It writes `bin\quicksilver_probe.txt`. It does **not** reset
-itself, so set `probe=0` (or delete the line) before the next launch.
+change a value. `log=0` keeps the log empty until you set it to 1.
 
 ## Reading the log
 
