@@ -1,0 +1,28 @@
+QuicksilverVI License
+
+Copyright (c) 2026 ApolloVulpez. All rights reserved.
+
+QuicksilverVI is closed-source software. The source code, build scripts,
+documentation and binaries (the "Software") are the property of
+ApolloVulpez.
+
+You may download the official release packages from
+https://github.com/ApolloVulpez/QuicksilverVI/releases and use them for
+personal, non-commercial use.
+
+Without written permission from ApolloVulpez, you may not:
+- Copy, publish, share or redistribute the Software or parts of it.
+- Modify or create derivative works from the Software.
+- Sell, rent, sublicense or include the Software in a paid product.
+- Publish modified or repackaged versions of the Software.
+
+Third-party components keep their own licenses. VISE
+(https://github.com/letilav0/VISE) is MIT licensed and is not part of the
+QuicksilverVI release files.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
