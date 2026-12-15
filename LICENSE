@@ -2,9 +2,11 @@ QuicksilverVI License
 
 Copyright (c) 2026 ApolloVulpez. All rights reserved.
 
-QuicksilverVI is closed-source software. The source code, build scripts,
-documentation and binaries (the "Software") are the property of
-ApolloVulpez.
+QuicksilverVI is closed-source software. The source code, build scripts
+and binaries (the "Software") are the property of ApolloVulpez.
+
+The documentation in this repo (README and issue templates) may be read
+and linked to. It is not part of the "Software".
 
 You may download the official release packages from
 https://github.com/ApolloVulpez/QuicksilverVI/releases and use them for

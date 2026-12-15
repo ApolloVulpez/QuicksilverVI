@@ -47,7 +47,7 @@
 | Lower Jason's speed | **G** | **D-pad Left** |
 | Reset Jason's speed | **Y** | **D-pad Down** |
 
-The speed keys work only while slow motion is on. The keyboard and gamepad controls are customizable in `quicksilver.ini`. The mod reads the keyboard directly from Windows, with `GetAsyncKeyState` and a low-level keyboard hook. The runner does not need to pass these keys to the game. Custom gamepad bindings apply only when XInput is available. If a key still does nothing, set `Logging = true`, restart the game, press the key, and look for `quicksilver: keyboard hook installed` and `quicksilver: keyboard raw ...` in `vise.log`. The `quicksilver.ini` in the release zip keeps `Logging = false`. Set it to `true` only for this check, then set it back to `false` when the keys work. If a game action uses the same key, change it in the ini.
+The speed keys work only while slow motion is on. The keyboard and gamepad controls are customizable in `quicksilver.ini`. The mod reads the keyboard directly from Windows, with `GetAsyncKeyState` and a low-level keyboard hook. The runner does not need to pass these keys to the game. Custom gamepad bindings apply only when XInput is available. If a key still does nothing, add `Logging = true` under `[quicksilver]` in `quicksilver.ini`, restart the game, press the key, and look for `quicksilver: keyboard hook installed` and `quicksilver: keyboard raw ...` in `vise.log`. The release `quicksilver.ini` has no `Logging` key, so logging is off by default. Set the line to `false` or remove it when the keys work. If a game action uses the same key, change it in the ini.
 
 
 ## Install
@@ -57,7 +57,7 @@ Quicksilver is a VISE plugin. **Install VISE for your runner first.** This repo 
 1. Download the latest release zip from [Releases](https://github.com/ApolloVulpez/QuicksilverVI/releases/latest). The zip holds `plugins\quicksilver.asi` and `quicksilver.ini`.
 2. Put `plugins\quicksilver.asi` in the VISE `plugins` folder next to your runner `.exe` (for example, `CNF-Larp-AMD\bin\plugins\quicksilver.asi`).
 3. Optional: copy `quicksilver.ini` to the folder above `plugins\` (usually `bin\`, next to `vise.ini`). The plugin reads the file from there. With no file, the defaults run.
-4. Launch the game. VISE's `vise.log` should list `quicksilver.asi` under loaded plugins. With `Logging = true`, the plugin also writes `Quicksilver 0.2.0: loaded`.
+4. Launch the game. VISE's `vise.log` should list `quicksilver.asi` under loaded plugins. With `Logging = true` added to the ini, the plugin also writes `Quicksilver 0.2.0: loaded`.
 
 ### Updating
 
