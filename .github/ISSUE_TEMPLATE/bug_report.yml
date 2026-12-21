@@ -13,8 +13,8 @@ body:
     id: quicksilver-version
     attributes:
       label: Quicksilver version
-      description: The version in the README or the load log.
-      placeholder: "0.2.0"
+      description: The version shown in the README.
+      placeholder: "0.3.0"
     validations:
       required: true
   - type: dropdown
@@ -77,7 +77,7 @@ body:
     id: log
     attributes:
       label: Log
-      description: Set Logging = true in quicksilver.ini, reproduce the bug, then paste the matching lines from vise.log.
+      description: Paste the matching lines from vise.log for this bug, if you have them.
       render: shell
     validations:
       required: false

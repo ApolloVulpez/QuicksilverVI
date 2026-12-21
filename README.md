@@ -4,7 +4,7 @@
 
 <p><strong>Quicksilver Powers for GTA VI 1.0.2.1</strong></p>
 
-![Current version](https://img.shields.io/badge/current%20version-0.2.0-ec4899?style=flat-square)
+![Current version](https://img.shields.io/badge/current%20version-0.3.0-ec4899?style=flat-square)
 ![Downloads](https://img.shields.io/github/downloads/ApolloVulpez/QuicksilverVI/total?label=downloads&color=brightgreen)
 [![License](https://img.shields.io/badge/license-all%20rights%20reserved-ef4444?style=flat-square)](#license)
 [![Game version](https://img.shields.io/badge/xbox-1.0.2.1-f59e0b?style=flat-square)](#compatibility)
@@ -22,21 +22,26 @@
 
 ---
 
-**QuicksilverVI** is a VISE plugin for **GTA VI 1.0.2.1**. It gives powers to Jason and Lucia by slowing time to **0.05x** while they keep their real-time movement, animation and physics. Optional abilities add heavy mass, a sky-blue trail, touch ragdoll, smash-through and melee launches.
+**QuicksilverVI** is a VISE plugin for **GTA VI 1.0.2.1**. It gives powers to Jason by slowing time to **0.05x** while he keeps his real-time movement, animation and physics. Optional abilities add heavy mass, a sky-blue trail, touch ragdoll, smash-through, melee launches, a speed shock wave and window smashing.
 
 
 ## Features
 
-- **Slow motion.** The world runs at `0.05x`. Jason moves, animates and collides at real time.
-- **Speed control.** D-pad Left / Right changes Jason's speed in 0.5x steps. D-pad Down resets it to 1x.
+- **Slow motion.** The world runs at `0.05x` by default. Jason moves, animates and collides at real time.
+- **Speed control.** T / G / Y or D-pad change Jason's speed in 0.5x steps. D-pad Down resets it to 1x.
+- **World speed.** `[` and `]` change the world speed from `0.01x` to `1.0x` while slow motion is on. On gamepad, hold RB and press D-pad Left / Right.
+- **New movement and physics.** The plugin controls Jason's velocity itself: WASD, the arrow keys or the left stick move him, relative to the camera. Hold Shift / LB to jog. Tap Shift / LB to sprint. Space / X jumps at real time. Jumps, falls, inclines and stairs work like normal play. Cars and props no longer launch or teleport Jason.
+- **Abilities toggle.** Numpad 5 / RS turns the abilities off and on: mass, touch ragdoll, smash, push and window smash. Slow motion stays on. The HUD shows abilities on or off.
 - **Mass.** Jason's mass is multiplied by 1000 while slow motion is on, so his body knocks peds and props aside.
 - **Electric trail.** Sky-blue sparks and smoke follow both hands and both feet.
-- **Touch ragdoll.** Peds Jason touches go limp.
+- **Touch push.** Cars, peds and props Jason runs into get his exact speed. A stopped car leaves at 500 m/s when he runs 500 m/s. Cars are pushed in one hit and crumple.
 - **Smash.** He breaks and launches loose props ahead of him.
-- **Melee launch.** His punches and kicks send peds, vehicles and objects flying.
+- **Melee launch.** His punches and kicks send peds, vehicles and objects flying. Punch speed follows his speed multiplier: the faster he moves, the faster he punches.
+- **Window smash.** At over 300 m/s, cars Jason passes within 2 meters have their windows blown out, without contact.
 - **Water walking.** While slow motion is on, Jason runs on water instead of sinking. His speed is capped at 20x on the water, and the plugin builds the floor only over water.
-- **HUD.** The on-screen readout shows his speed.
-- **Config.** Every ability can be turned off in `quicksilver.ini`. Logging is off by default.
+- **Minigames and interactions.** Minigames (snapgun, safes, car key cloning and others) and interactions (prompts, hold-to-press, keypads and others) run at Jason's time in slow motion.
+- **HUD.** The readout shows the world speed, Jason's speed multiplier, his speed in m/s and abilities on or off.
+- **Config.** Ability settings and key bindings are in `quicksilver.ini`.
 
 ## Controls
 
@@ -46,8 +51,16 @@
 | Raise Jason's speed | **T** | **D-pad Right** (0.5x steps) |
 | Lower Jason's speed | **G** | **D-pad Left** |
 | Reset Jason's speed | **Y** | **D-pad Down** |
+| Toggle abilities | **Numpad 5** | **RS** |
+| Lower world speed | `[` | Hold **RB**, press **D-pad Left** |
+| Raise world speed | `]` | Hold **RB**, press **D-pad Right** |
+| Move | **W A S D** or arrow keys | **Left stick** |
+| Jump | **Space** | **X** |
+| Jog / sprint | Hold **Shift** = jog, tap **Shift** = sprint | Hold **LB** = jog, tap **LB** = sprint |
 
-The speed keys work only while slow motion is on. The keyboard and gamepad controls are customizable in `quicksilver.ini`. The mod reads the keyboard directly from Windows, with `GetAsyncKeyState` and a low-level keyboard hook. The runner does not need to pass these keys to the game. Custom gamepad bindings apply only when XInput is available. If a key still does nothing, add `Logging = true` under `[quicksilver]` in `quicksilver.ini`, restart the game, press the key, and look for `quicksilver: keyboard hook installed` and `quicksilver: keyboard raw ...` in `vise.log`. The release `quicksilver.ini` has no `Logging` key, so logging is off by default. Set the line to `false` or remove it when the keys work. If a game action uses the same key, change it in the ini.
+The speed keys work only while slow motion is on. The abilities toggle works at any time. The keyboard and gamepad bindings are customizable in `quicksilver.ini`. The mod reads the keyboard directly from Windows, with `GetAsyncKeyState` and a low-level keyboard hook. The runner does not need to pass these keys to the game. Custom gamepad bindings apply only when XInput is available. If a game action uses the same key, change it in the ini.
+
+The movement keys (WASD, arrows, left stick, Shift / LB, Space / X) are fixed.
 
 
 ## Install
@@ -57,7 +70,7 @@ Quicksilver is a VISE plugin. **Install VISE for your runner first.** This repo 
 1. Download the latest release zip from [Releases](https://github.com/ApolloVulpez/QuicksilverVI/releases/latest). The zip holds `plugins\quicksilver.asi` and `quicksilver.ini`.
 2. Put `plugins\quicksilver.asi` in the VISE `plugins` folder next to your runner `.exe` (for example, `CNF-Larp-AMD\bin\plugins\quicksilver.asi`).
 3. Optional: copy `quicksilver.ini` to the folder above `plugins\` (usually `bin\`, next to `vise.ini`). The plugin reads the file from there. With no file, the defaults run.
-4. Launch the game. VISE's `vise.log` should list `quicksilver.asi` under loaded plugins. With `Logging = true` added to the ini, the plugin also writes `Quicksilver 0.2.0: loaded`.
+4. Launch the game. VISE's `vise.log` should list `quicksilver.asi` under loaded plugins.
 
 ### Updating
 
@@ -69,7 +82,20 @@ Quicksilver is a VISE plugin. **Install VISE for your runner first.** This repo 
 
 ## Configuration
 
-The controls are set in the `[quicksilver]` section of `quicksilver.ini`. Set `WaterWalk = false` there to turn water walking off while slow motion runs.
+All settings are in the `[quicksilver]` section of `quicksilver.ini`.
+
+### Abilities
+
+| Setting | Default | Action |
+| :--- | :--- | :--- |
+| `ExtremeMass` | `true` | Make Jason and Lucia have more mass when time is slowed |
+| `MassMultiplier` | `1000` | How much heavier they are while slow motion is on |
+| `ElectricTrail` | `true` | Sky-blue electric trail on both hands and feet while slow motion is on |
+| `ShowHud` | `true` | Show the HUD while slow motion is on |
+| `Knockback` | `true` | Peds Jason touches go limp; cars, peds and props he runs into take his speed; windows smash over 300 m/s |
+| `PunchKickCars` | `true` | While slow motion is on, punches and kicks send cars and loose objects flying |
+| `PunchKickPeds` | `true` | While slow motion is on, punches and kicks send pedestrians flying |
+| `WaterWalk` | `true` | Run on water while slow motion is on |
 
 ### Keyboard
 
@@ -79,8 +105,11 @@ The controls are set in the `[quicksilver]` section of `quicksilver.ini`. Set `W
 | `SpeedUpKey` | `T` | Raise the speed by 0.5x while slow motion is on |
 | `SpeedDownKey` | `G` | Lower the speed by 0.5x while slow motion is on |
 | `SpeedResetKey` | `Y` | Reset the speed to 1x while slow motion is on |
+| `AbilitiesKey` | `Numpad5` | Turn abilities (mass, touch ragdoll, smash, push, window smash) off or on |
+| `WorldDownKey` | `[` | Lower the world speed while slow motion is on |
+| `WorldUpKey` | `]` | Raise the world speed while slow motion is on |
 
-Use one letter or number, `F1` to `F24`, an arrow key, or a named key such as `Space`, `Enter`, `Esc`, `Tab`, `Shift`, `Ctrl` or `Alt`.
+Use one letter or number, `F1` to `F24`, `Numpad0` to `Numpad9`, an arrow key, or a named key such as `Space`, `Enter`, `Esc`, `Tab`, `Shift`, `Ctrl` or `Alt`.
 
 ### Gamepad
 
@@ -91,6 +120,8 @@ Use one letter or number, `F1` to `F24`, an arrow key, or a named key such as `S
 | `SpeedUpButton` | `DpadRight` | Raise the speed by 0.5x while slow motion is on |
 | `SpeedDownButton` | `DpadLeft` | Lower the speed by 0.5x while slow motion is on |
 | `SpeedResetButton` | `DpadDown` | Reset the speed to 1x while slow motion is on |
+| `AbilitiesButton` | `RS` | Button to turn abilities off or on |
+| `WorldModifierButton` | `RB` | Hold to use D-pad Left / Right for world speed |
 
 Use `A`, `B`, `X`, `Y`, `LB`, `RB`, `Back`, `Start`, `DpadLeft`, `DpadRight`, `DpadUp`, `DpadDown`, `LS` or `RS`. The other settings are in the same file. Every key is optional. Custom gamepad bindings apply only when XInput is available.
 
