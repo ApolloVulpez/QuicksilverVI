@@ -30,7 +30,7 @@
 - **Slow motion.** The world runs at `0.05x` by default. Jason moves, animates and collides at real time.
 - **Speed control.** T / G / Y or D-pad change Jason's speed in 0.5x steps. D-pad Down resets it to 1x.
 - **World speed.** `[` and `]` change the world speed from `0.01x` to `1.0x` while slow motion is on. On gamepad, hold RB and press D-pad Left / Right.
-- **New movement and physics.** The plugin controls Jason's velocity itself: WASD, the arrow keys or the left stick move him, relative to the camera. Hold Shift / LB to jog. Tap Shift / LB to sprint. Space / X jumps at real time. Jumps, falls, inclines and stairs work like normal play. Cars and props no longer launch or teleport Jason.
+- **New movement and physics.** The plugin controls Jason's velocity itself: WASD, the arrow keys or the left stick move him, relative to the camera. On keyboard, hold Shift to jog and tap Shift to sprint. On gamepad, run works as in the game: in classic controls, hold A to jog and tap A to sprint; in modern controls, hold L3 with the stick fully pushed to sprint and push the stick halfway to jog. Space / X jumps at real time. Jumps, falls, inclines and stairs work like normal play. Cars and props no longer launch or teleport Jason.
 - **Abilities toggle.** Numpad 5 / RS turns the abilities off and on: mass, touch ragdoll, smash, push and window smash. Slow motion stays on. The HUD shows abilities on or off.
 - **Mass.** Jason's mass is multiplied by 1000 while slow motion is on, so his body knocks peds and props aside.
 - **Electric trail.** Sky-blue sparks and smoke follow both hands and both feet.
@@ -56,11 +56,11 @@
 | Raise world speed | `]` | Hold **RB**, press **D-pad Right** |
 | Move | **W A S D** or arrow keys | **Left stick** |
 | Jump | **Space** | **X** |
-| Jog / sprint | Hold **Shift** = jog, tap **Shift** = sprint | Hold **LB** = jog, tap **LB** = sprint |
+| Jog / sprint | Hold **Shift** = jog, tap **Shift** = sprint | Classic: hold **A** = jog, tap **A** = sprint. Modern: hold **L3** + full stick = sprint, half stick = jog |
 
 The speed keys work only while slow motion is on. The abilities toggle works at any time. The keyboard and gamepad bindings are customizable in `quicksilver.ini`. The mod reads the keyboard directly from Windows, with `GetAsyncKeyState` and a low-level keyboard hook. The runner does not need to pass these keys to the game. Custom gamepad bindings apply only when XInput is available. If a game action uses the same key, change it in the ini.
 
-The movement keys (WASD, arrows, left stick, Shift / LB, Space / X) are fixed.
+The movement controls (WASD, arrows, left stick, Shift, Space / X) are fixed. Gamepad running uses the game's own on-foot controls: A in classic controls, L3 and the left stick in modern controls.
 
 
 ## Install
