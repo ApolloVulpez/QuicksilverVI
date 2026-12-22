@@ -129,7 +129,7 @@ Use `A`, `B`, `X`, `Y`, `LB`, `RB`, `Back`, `Start`, `DpadLeft`, `DpadRight`, `D
 
 QuicksilverVI is closed source. Copyright (c) 2026 ApolloVulpez. All rights reserved.
 
-The source code is not published. You may download and use the official release packages for personal, non-commercial use. You may not copy, modify, republish or redistribute the mod without written permission. See [LICENSE](LICENSE) for the full terms.
+The source code is not published. You may download and use the official release packages for personal, non-commercial use, However you may use it any form of video/media with no restrictions. You may not copy, modify, republish or redistribute the mod without written permission. See [LICENSE](LICENSE) for the full terms.
 
 ## Dependency: VISE
 
